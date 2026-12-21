@@ -1,0 +1,28 @@
+# CS Learning Mentor OS public HTTPS reverse proxy
+# Protected by username/password login (shaofu), HttpOnly session cookie,
+# per-IP + global brute-force rate limiting, and sandboxed deny-all agy acp.
+shao-mentor.duckdns.org {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		Permissions-Policy "camera=(), geolocation=()"
+		-Server
+	}
+
+	reverse_proxy 127.0.0.1:8780 {
+		flush_interval -1
+	}
+
+	log {
+		output file /var/log/caddy/cs-learning-mentor-access.log {
+			roll_size 20MiB
+			roll_keep 10
+			roll_keep_for 720h
+		}
+		format json
+	}
+}

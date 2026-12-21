@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Golden Power Sequence, CTI Matrix &amp; Security Locks Lab</title>
+<style>
+  :root {
+    --bg:#191919; --panel:#202020; --card:#262626; --border:rgba(255,255,255,0.09);
+    --text:#e6e6e5; --muted:#9b9b9b; --cyan:#529cca; --amber:#ffa344;
+    --coral:#ff7369; --emerald:#4dab9a; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  [data-theme="light"] {
+    --bg:#f8f6f1; --panel:#ffffff; --card:#f1eee6; --border:#d6cfc2;
+    --text:#1e293b; --muted:#5b6778; --cyan:#0284c7; --amber:#b45309;
+    --coral:#e11d48; --emerald:#059669;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:14px; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; font-size:13px; }
+  .tabs { display:flex; gap:6px; margin-bottom:10px; flex-wrap:wrap; }
+  button { background:var(--card); color:var(--text); border:1px solid var(--border); padding:6px 10px; border-radius:7px; cursor:pointer; font-size:12px; font-weight:600; }
+  button.active { border-color:var(--cyan); color:var(--cyan); background:rgba(34,211,238,.15); }
+  button.on { border-color:var(--emerald); color:var(--emerald); background:rgba(52,211,153,.15); }
+  button.bad { border-color:var(--coral); color:var(--coral); background:rgba(251,113,133,.15); }
+  button.warn { border-color:var(--amber); color:var(--amber); background:rgba(245,158,11,.15); }
+  .panel { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px; }
+  .node { flex:1; min-width:130px; background:var(--card); border:1px solid var(--border); border-radius:8px; padding:9px; text-align:center; }
+  .node.live { border-color:var(--emerald); }
+  .node.err { border-color:var(--coral); }
+  .mono { font-family:var(--mono); }
+  .msg { background:var(--card); border-left:3px solid var(--cyan); padding:8px 10px; border-radius:6px; font-size:12px; line-height:1.5; margin-top:8px; }
+  .msg.err { border-left-color:var(--coral); }
+  .msg.ok { border-left-color:var(--emerald); }
+  table { width:100%; border-collapse:collapse; font-family:var(--mono); font-size:12px; margin:8px 0; }
+  th, td { border:1px solid var(--border); padding:6px; text-align:center; }
+  th { background:var(--card); color:var(--muted); }
+  .dot { width:18px; height:18px; border-radius:5px; border:1px solid var(--border); background:var(--card); cursor:pointer; display:inline-block; }
+  .dot.set { background:var(--coral); border-color:var(--coral); }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+  <div class="tabs">
+    <button class="active" data-tab="seq">① 開關黃金順序沙盒</button>
+    <button data-tab="cti">② CTI / CTM 交叉矩陣</button>
+    <button data-tab="locks">③ 四把安全鎖 &amp; LAR/OSLAR</button>
+  </div>
+
+  <!-- Tab 1: Golden Sequence -->
+  <div id="tab-seq" class="panel">
+    <div style="margin-bottom:8px;color:var(--muted);font-size:12px">
+      故意按錯順序試試看！正確開啟＝<b>Sink → Link → Source</b>；正確關閉＝<b>停 Source → Flush 排空 → 關 Link &amp; Sink</b>。
+    </div>
+    <div class="row">
+      <div class="node" id="nSrc">
+        <div class="mono"><b>Source (ETM)</b></div>
+        <div style="margin:6px 0"><button id="tSrc">OFF</button></div>
+      </div>
+      <div class="mono" style="color:var(--muted)">→</div>
+      <div class="node" id="nLnk">
+        <div class="mono"><b>Link (Funnel/Rep)</b></div>
+        <div style="margin:6px 0"><button id="tLnk">OFF</button></div>
+      </div>
+      <div class="mono" style="color:var(--muted)">→</div>
+      <div class="node" id="nSnk">
+        <div class="mono"><b>Sink (ETF/ETR)</b></div>
+        <div style="margin:6px 0"><button id="tSnk">OFF</button></div>
+      </div>
+    </div>
+    <div class="row">
+      <button class="warn" id="btnFlushSeq">⚡ 執行 ATB Flush (AFVALID→AFREADY)</button>
+      <button id="btnResetSeq">↺ 重置全部為 OFF</button>
+    </div>
+    <div class="msg" id="seqMsg">目前所有元件皆為 OFF。請試著依序啟動，或故意先開 ETM 看看會發生什麼事！</div>
+  </div>
+
+  <!-- Tab 2: CTI Matrix -->
+  <div id="tab-cti" class="panel hidden">
+    <div style="margin-bottom:6px;color:var(--muted);font-size:12px">
+      勾選把來源 Trigger Input 接到共用 Channel（此處顯示常見的 4 條通道 Ch0–Ch3；CoreSight 架構最多支援 32 條），再把目標 Trigger Output 接到同一條 Channel！
+    </div>
+    <table>
+      <thead>
+        <tr><th>硬體事件 / 動作</th><th>Ch 0</th><th>Ch 1</th><th>Ch 2</th><th>Ch 3</th></tr>
+      </thead>
+      <tbody id="ctiBody"></tbody>
+    </table>
+    <div class="row">
+      <button class="bad" id="btnFireCrash">🚨 觸發「Core 0 當機/斷點訊號」</button>
+      <button id="btnPresetCti">✨ 載入經典「一核當機→全核停＋TMC停錄」接線</button>
+    </div>
+    <div class="msg" id="ctiMsg">尚未觸發事件。點上方矩陣格子自行接線，再按下觸發鍵驗證！</div>
+  </div>
+
+  <!-- Tab 3: Security Auth & Locks -->
+  <div id="tab-locks" class="panel hidden">
+    <div style="margin-bottom:8px;color:var(--muted);font-size:12px">
+      測試硬體安全四把鎖（DBGEN/NIDEN/SPIDEN/SPNIDEN）、OS Lock（OSLAR）與系統級 IP 的 LAR（0xC5ACCE55）。
+    </div>
+    <div class="row">
+      <button id="lDbgen">DBGEN = 0</button>
+      <button id="lNiden">NIDEN = 0</button>
+      <button id="lSpiden">SPIDEN = 0</button>
+      <button id="lSpniden">SPNIDEN = 0</button>
+      <button id="lOslar">OS Lock = LOCKED</button>
+      <button id="lLar">TMC LAR = LOCKED</button>
+    </div>
+    <div class="row">
+      <button class="active" id="btnTestNsTrace">測試：錄製 Non-Secure Trace 並寫入 TMC 暫存器</button>
+      <button class="warn" id="btnTestSecTrace">測試：錄製 Secure 世界 Trace</button>
+    </div>
+    <div class="msg" id="lockMsg">註：Armv8.4（FEAT_Debugv8p4）已將 PE 內部除錯元件的 Software Lock（EDLAR）廢棄，改由 OSLAR_EL1 與 MDCR_EL3 把關；系統級外圍 CoreSight IP（如 TMC/Funnel）則視世代實作 LAR（0xC5ACCE55）。</div>
+  </div>
+
+<script>
+(function(){
+  window.addEventListener('message', (e) => {
+    if (e.data && e.data.type === 'cs-theme') {
+      document.documentElement.dataset.theme = e.data.theme === 'light' ? 'light' : 'dark';
+    }
+  });
+  const el = id => document.getElementById(id);
+
+  // Tab switch
+  document.querySelectorAll('[data-tab]').forEach(btn => {
+    btn.onclick = () => {
+      document.querySelectorAll('[data-tab]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      ['seq','cti','locks'].forEach(t => el('tab-'+t).classList.toggle('hidden', t !== btn.dataset.tab));
+    };
+  });
+
+  // --- Tab 1: Sequence ---
+  const seq = { src:false, lnk:false, snk:false, dirty:false, flushed:true };
+  function setSeqMsg(text, cls='') {
+    const m = el('seqMsg');
+    m.className = 'msg ' + cls;
+    m.innerHTML = text;
+  }
+  function renderSeq() {
+    el('tSrc').textContent = seq.src ? 'ON' : 'OFF'; el('tSrc').className = seq.src ? 'on' : '';
+    el('tLnk').textContent = seq.lnk ? 'ON' : 'OFF'; el('tLnk').className = seq.lnk ? 'on' : '';
+    el('tSnk').textContent = seq.snk ? 'ON' : 'OFF'; el('tSnk').className = seq.snk ? 'on' : '';
+    el('nSrc').className = 'node' + (seq.src ? ' live' : '');
+    el('nLnk').className = 'node' + (seq.lnk ? ' live' : '');
+    el('nSnk').className = 'node' + (seq.snk ? ' live' : '');
+  }
+  el('tSnk').onclick = () => {
+    if (!seq.snk) {
+      seq.snk = true;
+      setSeqMsg('✅ Step 1 正確：先開啟 Sink（ETR/ETF），下游接收端已就緒可拉高 ATREADY！', 'ok');
+    } else {
+      if (seq.src) {
+        setSeqMsg('☠ 嚴重違規！Source (ETM) 還在開著就關掉 Sink → 上游立即遭遇永久反壓，ETM FIFO 爆滿溢出！', 'err');
+      } else if (seq.dirty && !seq.flushed) {
+        setSeqMsg('⚠ 資料截斷事故！停止 Source 後尚未執行 ATB Flush 就關掉 Sink → 管線中最後殘留的關鍵封包與不完整 16-byte Frame 全數遺失！', 'err');
+      } else {
+        setSeqMsg('✅ 安全關閉 Sink！管線已排空，所有 Trace 資料完整保存。', 'ok');
+      }
+      seq.snk = false;
+    }
+    renderSeq();
+  };
+  el('tLnk').onclick = () => {
+    if (!seq.lnk) {
+      seq.lnk = true;
+      if (!seq.snk) setSeqMsg('⚠ 提醒：建議先開 Sink 再開 Link，確保下游就緒。', 'err');
+      else setSeqMsg('✅ Step 2 正確：已打開 Funnel / Replicator 路由與濾波器！', 'ok');
+    } else {
+      if (seq.src || (seq.dirty && !seq.flushed)) {
+        setSeqMsg('☠ 違規！尚未停 Source 或未 Flush 完成就關閉 Link，資料路徑中斷造成殘留封包遺失與反壓！', 'err');
+      } else {
+        setSeqMsg('✅ 安全關閉 Link。', 'ok');
+      }
+      seq.lnk = false;
+    }
+    renderSeq();
+  };
+  el('tSrc').onclick = () => {
+    if (!seq.src) {
+      seq.src = true; seq.dirty = true; seq.flushed = false;
+      if (!seq.snk || !seq.lnk) {
+        setSeqMsg('☠ 順序反了！Sink 或 Link 尚未開啟就先啟動 ETM → ATREADY=0 / 路徑不通，開頭最關鍵的 Sync 與分支封包立即被反壓塞爆 FIFO 丟失！', 'err');
+      } else {
+        setSeqMsg('✅ Step 3 完美啟動！Sink → Link → Source 黃金順序完成，Trace 封包穩定寫入 RAM。', 'ok');
+      }
+    } else {
+      seq.src = false;
+      setSeqMsg('✅ 關閉 Step 1：已停止 Source 注入新資料。<b>下一步請先按「執行 ATB Flush」把管線殘留資料沖進 Sink！</b>', 'ok');
+    }
+    renderSeq();
+  };
+  el('btnFlushSeq').onclick = () => {
+    if (seq.src) setSeqMsg('⚠ Source 還在持續產出封包，請先關閉 Source 再 Flush！', 'err');
+    else if (!seq.snk || !seq.lnk) setSeqMsg('⚠ Link 或 Sink 已關閉，AFVALID 無法傳遞排空！', 'err');
+    else {
+      seq.flushed = true; seq.dirty = false;
+      setSeqMsg('✅ ATB Flush 完成（AFVALID=1 → AFREADY=1）！管線殘餘位元組已全數沖進 Sink，現在可以安全依序關閉 Link 與 Sink。', 'ok');
+    }
+  };
+  el('btnResetSeq').onclick = () => { Object.assign(seq,{src:false,lnk:false,snk:false,dirty:false,flushed:true}); setSeqMsg('已全部重置為 OFF。'); renderSeq(); };
+
+  // --- Tab 2: CTI Matrix ---
+  const rows = [
+    { key:'in_crash', label:'[Input] Core 0 當機 / 斷點事件' },
+    { key:'out_halt1', label:'[Output] 強制暫停 Core 1 (Halt)' },
+    { key:'out_stop_tmc', label:'[Output] 命令 TMC Flush 並停錄' },
+    { key:'out_ext', label:'[Output] 外部邏輯分析儀觸發腳' }
+  ];
+  const mat = { in_crash:[0,0,0,0], out_halt1:[0,0,0,0], out_stop_tmc:[0,0,0,0], out_ext:[0,0,0,0] };
+  function renderCti() {
+    const tb = el('ctiBody');
+    tb.innerHTML = '';
+    rows.forEach(r => {
+      const tr = document.createElement('tr');
+      let html = `<td style="text-align:left">${r.label}</td>`;
+      for (let c = 0; c < 4; c++) {
+        html += `<td><span class="dot ${mat[r.key][c]?'set':''}" data-k="${r.key}" data-c="${c}"></span></td>`;
+      }
+      tr.innerHTML = html;
+      tb.appendChild(tr);
+    });
+    tb.querySelectorAll('.dot').forEach(d => {
+      d.onclick = () => {
+        const k = d.dataset.k, c = Number(d.dataset.c);
+        mat[k][c] = mat[k][c] ? 0 : 1;
+        renderCti();
+      };
+    });
+  }
+  el('btnPresetCti').onclick = () => {
+    rows.forEach(r => mat[r.key] = [0,0,0,0]);
+    mat.in_crash[2] = 1; mat.out_halt1[2] = 1; mat.out_stop_tmc[2] = 1;
+    renderCti();
+    el('ctiMsg').className = 'msg ok';
+    el('ctiMsg').textContent = '已載入經典接線：全部綁定至 Channel 2。按下「觸發 Core 0 當機」看看硬體奈秒級連動！';
+  };
+  el('btnFireCrash').onclick = () => {
+    const activeChs = [0,1,2,3].filter(c => mat.in_crash[c]);
+    if (!activeChs.length) {
+      el('ctiMsg').className = 'msg err';
+      el('ctiMsg').textContent = 'Core 0 當機訊號沒有接到任何 CTM Channel，其他元件毫無反應（現場可能已被 Core 1 覆寫破壞）！';
+      return;
+    }
+    const triggered = [];
+    rows.slice(1).forEach(r => {
+      if (activeChs.some(c => mat[r.key][c])) triggered.push(r.label.replace('[Output] ',''));
+    });
+    el('ctiMsg').className = triggered.length ? 'msg ok' : 'msg err';
+    el('ctiMsg').innerHTML = triggered.length
+      ? `⚡ 硬體透過 CTM <b>Channel ${activeChs.join(', ')}</b> 在奈秒內同步觸發：<b>${triggered.join(' ＋ ')}</b>（完全免 CPU 軟體介入！）`
+      : `訊號已廣播至 Channel ${activeChs.join(', ')}，但沒有任何 Output 監聽該頻道。`;
+  };
+  renderCti();
+
+  // --- Tab 3: Security Locks ---
+  const lk = { dbgen:false, niden:false, spiden:false, spniden:false, oslarUnlocked:false, larUnlocked:false };
+  function renderLocks() {
+    const setBtn = (id, on, lbl) => { el(id).textContent = lbl; el(id).className = on ? 'on' : 'bad'; };
+    setBtn('lDbgen', lk.dbgen, `DBGEN = ${lk.dbgen?1:0}`);
+    setBtn('lNiden', lk.niden, `NIDEN = ${lk.niden?1:0}`);
+    setBtn('lSpiden', lk.spiden, `SPIDEN = ${lk.spiden?1:0}`);
+    setBtn('lSpniden', lk.spniden, `SPNIDEN = ${lk.spniden?1:0}`);
+    setBtn('lOslar', lk.oslarUnlocked, lk.oslarUnlocked ? 'OS Lock = UNLOCKED' : 'OS Lock = LOCKED');
+    setBtn('lLar', lk.larUnlocked, lk.larUnlocked ? 'TMC LAR = UNLOCKED (0xC5ACCE55)' : 'TMC LAR = LOCKED');
+  }
+  el('lDbgen').onclick = () => { lk.dbgen=!lk.dbgen; renderLocks(); };
+  el('lNiden').onclick = () => { lk.niden=!lk.niden; renderLocks(); };
+  el('lSpiden').onclick = () => { lk.spiden=!lk.spiden; renderLocks(); };
+  el('lSpniden').onclick = () => { lk.spniden=!lk.spniden; renderLocks(); };
+  el('lOslar').onclick = () => { lk.oslarUnlocked=!lk.oslarUnlocked; renderLocks(); };
+  el('lLar').onclick = () => { lk.larUnlocked=!lk.larUnlocked; renderLocks(); };
+
+  el('btnTestNsTrace').onclick = () => {
+    const probs = [];
+    if (!lk.niden && !lk.dbgen) probs.push('NIDEN/DBGEN 皆為 0 → Non-Secure 非侵入式追蹤權限被硬體禁止（Trace 封包靜默不產出）');
+    if (!lk.oslarUnlocked) probs.push('OS Lock（OSLAR）未解鎖 → PE 追蹤單元處於鎖定狀態');
+    if (!lk.larUnlocked) probs.push('TMC LAR 未寫入 0xC5ACCE55 → Self-Hosted MMIO 寫入 TMC 暫存器被靜默忽略！');
+    el('lockMsg').className = probs.length ? 'msg err' : 'msg ok';
+    el('lockMsg').innerHTML = probs.length
+      ? '❌ <b>操作遭硬體擋下：</b><br>• ' + probs.join('<br>• ')
+      : '✅ <b>全數放行！</b>Non-Secure Trace 認證通過、OS Lock 與 TMC LAR (0xC5ACCE55) 均已解鎖，可正常配置與錄製。';
+  };
+  el('btnTestSecTrace').onclick = () => {
+    const nsOk = lk.niden || lk.dbgen;
+    const secOk = (lk.spniden || lk.spiden) && nsOk;
+    const probs = [];
+    if (!secOk) probs.push('Secure 非侵入式追蹤需同時滿足對應認證條件（如 NIDEN/DBGEN 與 SPNIDEN/SPIDEN），否則硬體會在進入 Secure 世界時自動暫停輸出以防洩密！');
+    if (!lk.oslarUnlocked) probs.push('OS Lock（OSLAR）未解鎖');
+    if (!lk.larUnlocked) probs.push('TMC LAR 未寫入 0xC5ACCE55');
+    el('lockMsg').className = probs.length ? 'msg err' : 'msg ok';
+    el('lockMsg').innerHTML = probs.length
+      ? '❌ <b>Secure Trace 被攔截：</b><br>• ' + probs.join('<br>• ')
+      : '✅ <b>Secure Trace 認證全通！</b>（量產手機通常會透過 eFuse 關閉 SPIDEN/SPNIDEN 以保護金鑰）。';
+  };
+  renderSeq();
+  renderLocks();
+})();
+</script>
+</body>
+</html>

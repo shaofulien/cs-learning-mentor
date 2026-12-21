@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ATB Handshake, Backpressure &amp; Flush Lab</title>
+<style>
+  :root {
+    --bg:#191919; --panel:#202020; --card:#262626; --border:rgba(255,255,255,0.09);
+    --text:#e6e6e5; --muted:#9b9b9b; --cyan:#529cca; --amber:#ffa344;
+    --coral:#ff7369; --emerald:#4dab9a; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  [data-theme="light"] {
+    --bg:#f8f6f1; --panel:#ffffff; --card:#f1eee6; --border:#d6cfc2;
+    --text:#1e293b; --muted:#5b6778; --cyan:#0284c7; --amber:#b45309;
+    --coral:#e11d48; --emerald:#059669;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 14px; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, sans-serif; font-size: 13px; }
+  .top { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+  .title { font-weight: 700; font-size: 14px; color: var(--cyan); font-family: var(--mono); }
+  .controls { display: flex; flex-wrap: wrap; gap: 6px; }
+  button {
+    background: var(--card); color: var(--text); border: 1px solid var(--border);
+    padding: 6px 10px; border-radius: 7px; cursor: pointer; font-weight: 600; font-size: 12px;
+    transition: all .15s;
+  }
+  button:hover { border-color: var(--cyan); }
+  button.primary { background: rgba(34,211,238,.16); border-color: var(--cyan); color: var(--cyan); }
+  button.danger { background: rgba(251,113,133,.16); border-color: var(--coral); color: var(--coral); }
+  button.warn { background: rgba(245,158,11,.16); border-color: var(--amber); color: var(--amber); }
+  button.ok { background: rgba(52,211,153,.16); border-color: var(--emerald); color: var(--emerald); }
+  .pipeline { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+  @media (max-width: 680px) { .pipeline { grid-template-columns: 1fr 1fr; } }
+  .stage {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px;
+    position: relative;
+  }
+  .stage.stalled { border-color: var(--coral); box-shadow: 0 0 0 1px var(--coral) inset; }
+  .stage.flushing { border-color: var(--amber); box-shadow: 0 0 0 1px var(--amber) inset; }
+  .stage h4 { margin: 0 0 6px; font-size: 12px; font-family: var(--mono); display: flex; justify-content: space-between; }
+  .slots { display: flex; flex-wrap: wrap; gap: 4px; min-height: 28px; align-items: center; }
+  .pkt {
+    font-family: var(--mono); font-size: 11px; padding: 3px 6px; border-radius: 5px;
+    background: rgba(34,211,238,.18); border: 1px solid var(--cyan); color: var(--cyan);
+  }
+  .pkt.dropped { background: rgba(251,113,133,.2); border-color: var(--coral); color: var(--coral); }
+  .pkt.saved { background: rgba(52,211,153,.18); border-color: var(--emerald); color: var(--emerald); }
+  .signals { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 12px; }
+  .sig {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+    font-family: var(--mono); display: flex; justify-content: space-between; align-items: center;
+  }
+  .badge { padding: 2px 7px; border-radius: 99px; font-size: 11px; font-weight: 700; }
+  .hi { background: rgba(52,211,153,.2); color: var(--emerald); }
+  .lo { background: rgba(251,113,133,.2); color: var(--coral); }
+  .am { background: rgba(245,158,11,.22); color: var(--amber); }
+  .wave-wrap { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px; margin-bottom: 10px; overflow-x: auto; }
+  .log {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+    font-family: var(--mono); font-size: 11.5px; max-height: 115px; overflow-y: auto; line-height: 1.5;
+  }
+  .log div { border-bottom: 1px dashed rgba(143,163,192,.15); padding: 2px 0; }
+  .c-err { color: var(--coral); } .c-ok { color: var(--emerald); } .c-warn { color: var(--amber); } .c-muted { color: var(--muted); }
+</style>
+</head>
+<body>
+  <div class="top">
+    <div class="title">ATB PROTOCOL LAB · CYCLE #<span id="cyc">0</span></div>
+    <div class="controls">
+      <button class="primary" id="btnStep">▶ 步進 1 Cycle</button>
+      <button id="btnReady" class="ok">ATREADY = 1（下游就緒）</button>
+      <button id="btnSource" class="ok">ETM Source = ON</button>
+      <button id="btnFlush" class="warn">⚡ 發起 ATB Flush (AFVALID=1)</button>
+      <button id="btnHardStop" class="danger">☠ 不 Flush 直接關 Sink</button>
+      <button id="btnReset">↺ 重置</button>
+    </div>
+  </div>
+
+  <div class="signals">
+    <div class="sig"><span>ATVALID</span><span id="sValid" class="badge lo">0</span></div>
+    <div class="sig"><span>ATREADY</span><span id="sReady" class="badge hi">1</span></div>
+    <div class="sig"><span>AFVALID (Flush)</span><span id="sAfValid" class="badge lo">0</span></div>
+    <div class="sig"><span>AFREADY (Done)</span><span id="sAfReady" class="badge lo">0</span></div>
+    <div class="sig"><span>遺失封包 Overflow</span><span id="sDrop" class="badge hi">0</span></div>
+  </div>
+
+  <div class="pipeline">
+    <div class="stage" id="stEtm">
+      <h4><span>ETM Source FIFO</span><span class="c-muted" id="etmCap">0/4</span></h4>
+      <div class="slots" id="etmSlots"></div>
+    </div>
+    <div class="stage" id="stFunnel">
+      <h4><span>Funnel / ATB Pipe</span><span class="c-muted" id="funCap">0/2</span></h4>
+      <div class="slots" id="funSlots"></div>
+    </div>
+    <div class="stage" id="stFmt">
+      <h4><span>Sink Formatter Buf</span><span class="c-muted" id="fmtCap">0/2</span></h4>
+      <div class="slots" id="fmtSlots"></div>
+    </div>
+    <div class="stage" id="stRam">
+      <h4><span>System RAM (Saved)</span><span class="c-muted" id="ramCap">0</span></h4>
+      <div class="slots" id="ramSlots"></div>
+    </div>
+  </div>
+
+  <div class="wave-wrap">
+    <svg id="waveSvg" width="100%" height="104" viewBox="0 0 640 104" preserveAspectRatio="none"></svg>
+  </div>
+
+  <div class="log" id="logBox"></div>
+
+<script>
+(function(){
+  window.addEventListener('message', (e) => {
+    if (e.data && e.data.type === 'cs-theme') {
+      document.documentElement.dataset.theme = e.data.theme === 'light' ? 'light' : 'dark';
+    }
+  });
+  const state = {
+    cycle: 0, nextPkt: 1,
+    sourceOn: true, sinkOn: true, atReady: true, afValid: false, afReady: false,
+    etm: [], funnel: [], fmt: [], ram: [], dropped: 0, truncated: 0,
+    history: []
+  };
+  const el = id => document.getElementById(id);
+
+  function log(msg, cls = '') {
+    const d = document.createElement('div');
+    if (cls) d.className = cls;
+    d.textContent = `[C${state.cycle}] ${msg}`;
+    el('logBox').prepend(d);
+  }
+
+  function step() {
+    state.cycle++;
+    state.afReady = false;
+    const atValid = state.etm.length > 0 || state.funnel.length > 0;
+    const handshake = atValid && state.atReady && state.sinkOn;
+
+    // 1. Downstream transfer if ATREADY=1 & sinkOn
+    if (state.sinkOn && state.atReady) {
+      if (state.fmt.length > 0) {
+        const p = state.fmt.shift();
+        state.ram.push(p);
+      }
+      if (state.funnel.length > 0 && state.fmt.length < 2) {
+        state.fmt.push(state.funnel.shift());
+      }
+      if (state.etm.length > 0 && state.funnel.length < 2) {
+        state.funnel.push(state.etm.shift());
+      }
+    } else if (atValid) {
+      log('反壓發生！下游 ATREADY=0，ATB 傳輸停滯，上游 FIFO 持續堆積。', 'c-err');
+    }
+
+    // 2. Source generates a packet if ON
+    if (state.sourceOn) {
+      const tag = 'P' + String(state.nextPkt++).padStart(2, '0');
+      if (state.etm.length < 4) {
+        state.etm.push(tag);
+      } else {
+        state.dropped++;
+        log(`ETM FIFO 已滿（4/4）！封包 ${tag} 被丟棄 → Trace Overflow！`, 'c-err');
+      }
+    }
+
+    // 3. Flush completion check
+    if (state.afValid) {
+      if (!state.atReady) {
+        log('AFVALID=1 請求排空，但 ATREADY=0 下游阻塞，Flush 無法完成！', 'c-warn');
+      } else if (state.etm.length === 0 && state.funnel.length === 0 && state.fmt.length === 0) {
+        state.afReady = true;
+        state.afValid = false;
+        log('所有管線殘留位元組已沖進 RAM！上游回報 AFREADY=1，現在可以安全關閉 Sink。', 'c-ok');
+      } else {
+        log('AFVALID=1 持續排空管線殘餘資料中...', 'c-warn');
+      }
+    }
+
+    state.history.push({
+      v: (state.etm.length > 0 || state.funnel.length > 0) ? 1 : 0,
+      r: (state.atReady && state.sinkOn) ? 1 : 0,
+      fv: state.afValid ? 1 : 0,
+      fr: state.afReady ? 1 : 0,
+      xfer: handshake ? 1 : 0
+    });
+    if (state.history.length > 16) state.history.shift();
+    render();
+  }
+
+  function renderSlots(id, arr, cls='') {
+    const box = el(id);
+    box.innerHTML = '';
+    const slice = arr.slice(-10);
+    if (!slice.length) {
+      const s = document.createElement('span');
+      s.className = 'c-muted';
+      s.textContent = '空';
+      box.appendChild(s);
+      return;
+    }
+    slice.forEach(p => {
+      const sp = document.createElement('span');
+      sp.className = 'pkt ' + cls;
+      sp.textContent = p;
+      box.appendChild(sp);
+    });
+  }
+
+  function renderWave() {
+    const svg = el('waveSvg');
+    const h = state.history;
+    const rows = [
+      { label: 'ATVALID', key: 'v', color: '#22d3ee', y: 18 },
+      { label: 'ATREADY', key: 'r', color: '#34d399', y: 42 },
+      { label: 'AFVALID', key: 'fv', color: '#f59e0b', y: 66 },
+      { label: 'AFREADY', key: 'fr', color: '#a78bfa', y: 90 }
+    ];
+    let out = '';
+    const x0 = 68, stepW = 35;
+    rows.forEach(row => {
+      out += `<text x="4" y="${row.y + 4}" fill="currentColor" font-size="10" font-family="monospace">${row.label}</text>`;
+      if (h.length) {
+        let d = '';
+        h.forEach((pt, i) => {
+          const x = x0 + i * stepW;
+          const y = pt[row.key] ? row.y - 8 : row.y + 6;
+          if (i === 0) d += `M ${x} ${y}`;
+          else {
+            const prevY = h[i-1][row.key] ? row.y - 8 : row.y + 6;
+            if (prevY !== y) d += ` L ${x} ${prevY} L ${x} ${y}`;
+          }
+          d += ` L ${x + stepW} ${y}`;
+        });
+        out += `<path d="${d}" fill="none" stroke="${row.color}" stroke-width="2"/>`;
+      }
+    });
+    svg.innerHTML = out;
+  }
+
+  function render() {
+    el('cyc').textContent = state.cycle;
+    const v = (state.etm.length > 0 || state.funnel.length > 0) ? 1 : 0;
+    el('sValid').textContent = v; el('sValid').className = 'badge ' + (v ? 'hi' : 'lo');
+    const r = (state.atReady && state.sinkOn) ? 1 : 0;
+    el('sReady').textContent = r; el('sReady').className = 'badge ' + (r ? 'hi' : 'lo');
+    el('sAfValid').textContent = state.afValid ? 1 : 0;
+    el('sAfValid').className = 'badge ' + (state.afValid ? 'am' : 'lo');
+    el('sAfReady').textContent = state.afReady ? 1 : 0;
+    el('sAfReady').className = 'badge ' + (state.afReady ? 'hi' : 'lo');
+    el('sDrop').textContent = state.dropped + (state.truncated ? ` (+${state.truncated}截斷)` : '');
+    el('sDrop').className = 'badge ' + ((state.dropped + state.truncated) > 0 ? 'lo' : 'hi');
+
+    el('btnReady').textContent = state.atReady ? 'ATREADY = 1（下游就緒）' : 'ATREADY = 0（模擬反壓！）';
+    el('btnReady').className = state.atReady ? 'ok' : 'danger';
+    el('btnSource').textContent = state.sourceOn ? 'ETM Source = ON' : 'ETM Source = OFF';
+    el('btnSource').className = state.sourceOn ? 'ok' : 'warn';
+
+    el('etmCap').textContent = `${state.etm.length}/4`;
+    el('funCap').textContent = `${state.funnel.length}/2`;
+    el('fmtCap').textContent = `${state.fmt.length}/2`;
+    el('ramCap').textContent = `${state.ram.length} pkts`;
+
+    el('stEtm').className = 'stage' + (!r && state.etm.length ? ' stalled' : (state.afValid ? ' flushing' : ''));
+    el('stFunnel').className = 'stage' + (!r && state.funnel.length ? ' stalled' : (state.afValid ? ' flushing' : ''));
+    el('stFmt').className = 'stage' + (!state.sinkOn ? ' stalled' : (state.afValid ? ' flushing' : ''));
+
+    renderSlots('etmSlots', state.etm);
+    renderSlots('funSlots', state.funnel);
+    renderSlots('fmtSlots', state.fmt);
+    renderSlots('ramSlots', state.ram, 'saved');
+    renderWave();
+  }
+
+  el('btnStep').onclick = step;
+  el('btnReady').onclick = () => { state.atReady = !state.atReady; log(`手動切換 ATREADY = ${state.atReady ? 1 : 0}`, state.atReady ? 'c-ok' : 'c-err'); render(); };
+  el('btnSource').onclick = () => { state.sourceOn = !state.sourceOn; log(`ETM Source 切換為 ${state.sourceOn ? 'ON' : 'OFF'}`, 'c-warn'); render(); };
+  el('btnFlush').onclick = () => {
+    if (state.sourceOn) log('提醒：通常會先停 Source 再發 Flush，否則新封包仍持續湧入！', 'c-warn');
+    state.afValid = true;
+    log('Sink 拉高 AFVALID=1 向上游請求排空殘餘資料。請按「步進 1 Cycle」觀察排空！', 'c-warn');
+    render();
+  };
+  el('btnHardStop').onclick = () => {
+    const lost = state.etm.length + state.funnel.length + state.fmt.length;
+    state.sinkOn = false; state.atReady = false;
+    state.truncated += lost;
+    log(`☠ 事故！未做 ATB Flush 就直接關掉 ETR/Sink → 管線內殘留的 ${lost} 個最新封包（[${[...state.fmt,...state.funnel,...state.etm].join(', ')}]）永久遺失截斷！`, 'c-err');
+    state.etm = []; state.funnel = []; state.fmt = [];
+    render();
+  };
+  el('btnReset').onclick = () => {
+    Object.assign(state, { cycle:0, nextPkt:1, sourceOn:true, sinkOn:true, atReady:true, afValid:false, afReady:false, etm:[], funnel:[], fmt:[], ram:[], dropped:0, truncated:0, history:[] });
+    el('logBox').innerHTML = '';
+    log('實驗台已重置。建議任務：① 拉低 ATREADY=0 連按步進看反壓溢位；② 關 Source 後試試「直接關 Sink」vs「發起 Flush」的差別！', 'c-ok');
+    render();
+  };
+
+  log('歡迎使用 ATB 實驗台！先按幾次「步進 1 Cycle」建立流動，再試著拉低 ATREADY=0 製造反壓，或關 Source 後測試 Flush。', 'c-ok');
+  render();
+})();
+</script>
+</body>
+</html>

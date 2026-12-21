@@ -1,0 +1,70 @@
+{
+  "id": "/",
+  "name": "CS Learning Mentor",
+  "short_name": "CS Mentor",
+  "description": "電腦科學複雜觀念與系統架構深度理解、心智模型建構與費曼白話檢驗工作區",
+  "lang": "zh-Hant",
+  "dir": "ltr",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#191919",
+  "theme_color": "#191919",
+  "categories": ["education", "productivity", "developer tools"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png?v=2",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png?v=2",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png?v=2",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/favicon.svg?v=2",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "導師對話工作區",
+      "short_name": "對話學習",
+      "description": "進入目前學習單元的白話講解與費曼檢驗",
+      "url": "/?view=chat",
+      "icons": [
+        {
+          "src": "/pwa-192x192.png?v=2",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "知識架構與資料庫",
+      "short_name": "知識庫",
+      "description": "檢視學習單元樹、誤區帳本、互動圖解與架構口試",
+      "url": "/?view=record",
+      "icons": [
+        {
+          "src": "/pwa-192x192.png?v=2",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ]
+}

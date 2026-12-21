@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ARMv9 ETE→TRBE vs ETE→ATB→ETR &amp; TMC Lab</title>
+<style>
+  :root {
+    --bg:#191919; --panel:#202020; --card:#262626; --border:rgba(255,255,255,0.09);
+    --text:#e6e6e5; --muted:#9b9b9b; --cyan:#529cca; --amber:#ffa344;
+    --coral:#ff7369; --emerald:#4dab9a; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  [data-theme="light"] {
+    --bg:#f8f6f1; --panel:#ffffff; --card:#f1eee6; --border:#d6cfc2;
+    --text:#1e293b; --muted:#5b6778; --cyan:#0284c7; --amber:#b45309;
+    --coral:#e11d48; --emerald:#059669;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:14px; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; font-size:13px; }
+  .bar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; margin-bottom:12px; }
+  .title { font-family:var(--mono); font-weight:700; color:var(--cyan); font-size:14px; }
+  .ctrl { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  label { font-size:12px; color:var(--muted); display:flex; align-items:center; gap:5px; }
+  button { background:var(--card); color:var(--text); border:1px solid var(--border); padding:6px 10px; border-radius:7px; cursor:pointer; font-weight:600; font-size:12px; }
+  button.primary { border-color:var(--cyan); color:var(--cyan); background:rgba(34,211,238,.14); }
+  button.warn { border-color:var(--amber); color:var(--amber); background:rgba(245,158,11,.14); }
+  .compare { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:12px; }
+  @media (max-width:640px){ .compare{ grid-template-columns:1fr; } }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:11px; }
+  .card h4 { margin:0 0 8px; font-family:var(--mono); font-size:12.5px; display:flex; justify-content:space-between; }
+  .path { font-family:var(--mono); font-size:11px; color:var(--muted); background:var(--card); padding:6px 8px; border-radius:6px; margin-bottom:8px; }
+  .meter { height:12px; background:var(--card); border-radius:99px; overflow:hidden; margin:4px 0 8px; border:1px solid var(--border); }
+  .fill { height:100%; transition:width .25s; }
+  .stats { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; font-family:var(--mono); font-size:11.5px; }
+  .stat { background:var(--card); padding:6px; border-radius:6px; text-align:center; }
+  .stat b { display:block; font-size:14px; margin-top:2px; }
+  .ring-box { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:10px; }
+  .ring-box h4 { margin:0 0 8px; font-family:var(--mono); font-size:12px; display:flex; justify-content:space-between; align-items:center; }
+  .ring { display:grid; grid-template-columns:repeat(8,1fr); gap:5px; }
+  .rslot { background:var(--card); border:1px solid var(--border); border-radius:6px; padding:6px 4px; text-align:center; font-family:var(--mono); font-size:11px; }
+  .rslot.head { border-color:var(--emerald); background:rgba(52,211,153,.16); color:var(--emerald); }
+  .rslot.crash { border-color:var(--coral); background:rgba(251,113,133,.2); color:var(--coral); font-weight:700; }
+  .footnote { margin-top:8px; font-size:12px; color:var(--muted); line-height:1.45; }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <div class="title">ARMv9 TRBE vs ATB→ETR 頻寬賽道 ＋ TMC 環形緩衝實驗</div>
+    <div class="ctrl">
+      <label>活躍核心數: <input type="range" id="cores" min="1" max="8" value="4" /><b id="coresVal">4</b></label>
+      <label>單核流量(MB/s): <input type="range" id="rate" min="50" max="400" step="50" value="200" /><b id="rateVal">200</b></label>
+      <button class="primary" id="btnBurst">▶ 跑一輪多核突發壓測</button>
+    </div>
+  </div>
+
+  <div class="compare">
+    <div class="card">
+      <h4><span style="color:var(--amber)">傳統共用路徑：ETE → ATB → ETR</span><span id="etrStatus">OK</span></h4>
+      <div class="path">Core 0..N → Local/Main Funnel (瓶頸 800MB/s) → Formatter(+ATID) → ETR (+CATU/SMMU) → DRAM</div>
+      <div style="font-size:11px;color:var(--muted)">共用 ATB 匯流排使用率</div>
+      <div class="meter"><div id="etrBar" class="fill" style="width:0%;background:var(--amber)"></div></div>
+      <div class="stats">
+        <div class="stat">總需求<b id="etrNeed">0</b></div>
+        <div class="stat">實際寫入<b id="etrGot" style="color:var(--emerald)">0</b></div>
+        <div class="stat">反壓掉包<b id="etrDrop" style="color:var(--coral)">0</b></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h4><span style="color:var(--cyan)">ARMv9 直寫路徑：ETE → TRBE</span><span id="trbeStatus">OK</span></h4>
+      <div class="path">每顆 Core 專屬 ETE → TRBE → CPU 自身 MMU (虛擬位址免 CATU, 免 Formatter) → DRAM</div>
+      <div style="font-size:11px;color:var(--muted)">單核 TRBE 專屬通道使用率（上限 600MB/s × N 核）</div>
+      <div class="meter"><div id="trbeBar" class="fill" style="width:0%;background:var(--cyan)"></div></div>
+      <div class="stats">
+        <div class="stat">總需求<b id="trbeNeed">0</b></div>
+        <div class="stat">實際寫入<b id="trbeGot" style="color:var(--emerald)">0</b></div>
+        <div class="stat">反壓掉包<b id="trbeDrop" style="color:var(--emerald)">0</b></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="ring-box">
+    <h4>
+      <span>TMC-ETB / ETF Circular Buffer 行車記錄器模擬（8 格片上 SRAM）</span>
+      <span style="display:flex;gap:6px">
+        <button id="btnTick">+ 錄入下一個指令區塊</button>
+        <button class="warn" id="btnCrash">💥 模擬當機並凍結現場</button>
+      </span>
+    </h4>
+    <div class="ring" id="ringGrid"></div>
+    <div class="footnote" id="ringNote">
+      Circular Buffer 滿 8 格後會自動覆寫最舊資料（不佔系統 DRAM）；發生當機（Crash）立刻透過 CTI 停錄，即可完整保留「當機前最後 8 段」黃金現場！
+    </div>
+  </div>
+
+<script>
+(function(){
+  window.addEventListener('message', (e) => {
+    if (e.data && e.data.type === 'cs-theme') {
+      document.documentElement.dataset.theme = e.data.theme === 'light' ? 'light' : 'dark';
+    }
+  });
+  const el = id => document.getElementById(id);
+  const SHARED_ATB_CAP = 800; // MB/s shared bottleneck
+  const PER_CORE_TRBE_CAP = 600; // MB/s per core
+
+  function runSim() {
+    const cores = Number(el('cores').value);
+    const rate = Number(el('rate').value);
+    el('coresVal').textContent = cores;
+    el('rateVal').textContent = rate;
+
+    const totalNeed = cores * rate;
+    // Shared ATB->ETR includes ~6.25% Formatter overhead (1 aux byte per 16 bytes)
+    const fmtDemand = Math.round(totalNeed * 1.0625);
+    const etrGot = Math.min(fmtDemand, SHARED_ATB_CAP);
+    const etrDrop = Math.max(0, fmtDemand - SHARED_ATB_CAP);
+    const etrPct = Math.min(100, Math.round((fmtDemand / SHARED_ATB_CAP) * 100));
+
+    el('etrNeed').textContent = `${fmtDemand} MB/s`;
+    el('etrGot').textContent = `${etrGot} MB/s`;
+    el('etrDrop').textContent = `${etrDrop} MB/s`;
+    el('etrBar').style.width = etrPct + '%';
+    el('etrBar').style.background = etrDrop > 0 ? 'var(--coral)' : 'var(--amber)';
+    el('etrStatus').textContent = etrDrop > 0 ? '⚠ Funnel 擁塞溢位!' : '正常';
+    el('etrStatus').style.color = etrDrop > 0 ? 'var(--coral)' : 'var(--emerald)';
+
+    // Per-CPU TRBE scales linearly with cores, zero Formatter overhead
+    const trbeCap = cores * PER_CORE_TRBE_CAP;
+    const trbeGot = Math.min(totalNeed, trbeCap);
+    const trbeDrop = Math.max(0, totalNeed - trbeCap);
+    const trbePct = Math.min(100, Math.round((totalNeed / trbeCap) * 100));
+
+    el('trbeNeed').textContent = `${totalNeed} MB/s`;
+    el('trbeGot').textContent = `${trbeGot} MB/s`;
+    el('trbeDrop').textContent = `${trbeDrop} MB/s`;
+    el('trbeBar').style.width = trbePct + '%';
+    el('trbeStatus').textContent = trbeDrop > 0 ? '單核飽和' : '無擁塞直寫 ✓';
+    el('trbeStatus').style.color = trbeDrop > 0 ? 'var(--amber)' : 'var(--emerald)';
+  }
+
+  // Circular buffer state
+  let ring = new Array(8).fill(null);
+  let wp = 0, seq = 1, frozen = false;
+
+  function renderRing() {
+    const g = el('ringGrid');
+    g.innerHTML = '';
+    ring.forEach((v, i) => {
+      const d = document.createElement('div');
+      const isLast = v && i === ((wp + 7) % 8);
+      d.className = 'rslot' + (isLast ? (frozen ? ' crash' : ' head') : '');
+      d.innerHTML = `<div style="font-size:10px;color:var(--muted)">SRAM[${i}]</div><div>${v || '--'}</div>`;
+      g.appendChild(d);
+    });
+  }
+
+  el('btnTick').onclick = () => {
+    if (frozen) { frozen = false; el('ringNote').textContent = '已解除凍結，繼續行車記錄器循環覆寫。'; }
+    ring[wp] = 'T#' + String(seq++).padStart(2, '0');
+    wp = (wp + 1) % 8;
+    renderRing();
+  };
+  el('btnCrash').onclick = () => {
+    ring[wp] = 'CRASH!';
+    wp = (wp + 1) % 8;
+    frozen = true;
+    el('ringNote').innerHTML = '<b style="color:var(--coral)">💥 系統當機！CTI 瞬間凍結 ETB Circular Buffer</b> — 較早的無關資料已被覆寫，SRAM 裡完整保存事故發生前最後 7 段關鍵軌跡與 CRASH 現場！';
+    renderRing();
+  };
+
+  el('cores').oninput = runSim;
+  el('rate').oninput = runSim;
+  el('btnBurst').onclick = () => { el('cores').value = 8; el('rate').value = 300; runSim(); };
+
+  runSim();
+  for (let i = 0; i < 6; i++) el('btnTick').click();
+})();
+</script>
+</body>
+</html>

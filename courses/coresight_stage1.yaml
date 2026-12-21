@@ -1,0 +1,765 @@
+slug: coresight-stage1-hw
+title: "ARM CoreSight Stage 1：純硬體資料流與控制流心智模型"
+domain: "Digital Hardware"
+characteristics:
+  - Architectural
+  - Mechanistic
+  - Systems-oriented
+  - Design-oriented
+difficulty: intermediate
+source_status: verified_pack
+description: >
+  第一階段目標：「只看硬體邏輯，不碰 Linux 程式碼」，建立完整的資料流（Trace Path）、
+  控制流（Control Path）與觸發連動（Trigger Path）心智模型。共 6 章（L0 全局單元）＋
+  19 個核心單元（L1 深度模組），合計 25 個同構學習單元，全數配備 4 欄學習規格書、
+  4 份人工審核互動硬體實驗台與權威對照文件表。
+
+prerequisites:
+  - title: "匯流排握手基礎（Valid / Ready 概念）"
+    description: "理解 AMBA AXI/APB 等同步匯流排中，傳送端提出 Valid、接收端回應 Ready 才算完成傳輸的基本規則。"
+  - title: "記憶體對應暫存器（MMIO）與系統暫存器"
+    description: "知道 CPU 讀寫特定實體位址可控制硬體周邊（MMIO），與直接讀寫 CPU 內部 System Register 的差異。"
+  - title: "虛擬記憶體與頁表 / MMU 基本概念"
+    description: "理解連續實體記憶體 vs 經由 MMU/頁表映射分散頁面的概念（用於理解 ETR Scatter-Gather、CATU 與 ARMv9 TRBE）。"
+  - title: "CPU 執行流、分支跳躍與中斷（Exception）"
+    description: "理解指令多數循序執行，只有分支、間接跳轉與例外會改變 PC（用於理解 ETM/ETE 壓縮原理）。"
+
+reference_docs:
+  - chapters: "第 1、6 章"
+    title: "Linux 核心文件 Documentation/trace/coresight/coresight.rst"
+    focus: "最友善的入門總覽，先建立整體架構與名詞對照（第一階段跳過 sysfs/驅動實作細節）"
+  - chapters: "第 1–5 章"
+    title: "ARM CoreSight Architecture Specification v3.0"
+    focus: "只挑 Overview、ATB Protocol、Formatter、ROM Table 章節查閱"
+  - chapters: "第 4–5 章"
+    title: "ARM CoreSight SoC-600 Technical Reference Manual (TRM)"
+    focus: "看 Funnel、Replicator、TMC (ETF/ETR) 的運作模式圖與暫存器清單"
+  - chapters: "第 3、5 章"
+    title: "ARM Architecture Reference Manual (ARMv9-A)"
+    focus: "查閱 ETE 與 TRBE 的 Overview 章節（跳過細部指令編碼表）"
+
+capstone_questions:
+  - id: q1_startup_order
+    question: "為什麼啟動 Trace 時必須先開 ETR/ETF 再開 ETM，順序反過來會發生什麼事？"
+    rubric_focus: "需講清 Sink→Link→Source 順序、ATVALID/ATREADY 反壓或未就緒導致封包丟失/FIFO 溢位/截斷。"
+    related_chapters: [2, 6]
+  - id: q2_funnel_formatter
+    question: "兩個 ETM 同時把資料送進同一個 Funnel 時，最後存進 RAM 的資料靠什麼機制才不會混成一團亂碼？"
+    rubric_focus: "需同時涵蓋 7-bit ATID（0x01–0x6F 識別來源）與 Trace Formatter 16-byte Frame 交錯封裝（含 ID 變更標記與輔助位元），不可只背名詞。"
+    related_chapters: [2, 4]
+  - id: q3_flush_stop
+    question: "停止錄製時，如果不做 ATB Flush 就直接把 ETR 關掉，資料會出現什麼問題？"
+    rubric_focus: "需說明管線中（ETM/Funnel/ETF/Formatter 內部緩衝）殘留位元組未被 AFVALID/AFREADY 沖進 Sink，導致尾段資料截斷（往往正是當機最後幾微秒）、16-byte Frame 不完整或上游反壓卡住。"
+    related_chapters: [2, 6]
+  - id: q4_trbe_vs_etr
+    question: "同樣是把 CPU Trace 存進 DRAM，走 ETE → TRBE 跟走 ETE → ATB → ETR 在硬體路徑上有什麼本質差別？"
+    rubric_focus: "需對比 TRBE 每核直連 ETE、繞過共用 ATB/Funnel、直接使用 CPU 自身 MMU 寫入虛擬連續緩衝區，對比 ATB→Funnel→ETR 共用匯流排競爭與 CATU/SMMU 位址轉換在頻寬、延遲與系統級共享追蹤上的權衡。"
+    related_chapters: [5]
+
+chapters:
+  # =========================================================================
+  # Chapter 1
+  # =========================================================================
+  - chapter_num: 1
+    slug: ch1-global-architecture-three-paths
+    title: "全域架構與「三種通道」思維"
+    reference_hint: "coresight.rst Overview & CoreSight Arch Spec v3.0 (Overview, ROM Table, Lock Access)"
+    summary: "用 15 分鐘建立整套 ARM CoreSight 除錯與追蹤子系統的鳥瞰心智模型：為什麼要把複雜 SoC 拆成 Trace / Control / Trigger 三張獨立網路，以及除錯端如何先自動發現晶片元件、再合法解鎖操作暫存器。"
+    analogy: "把一顆複雜 SoC 想成一座自動化核電廠：廠內同時鋪設三套互不干擾的管線——黑盒子錄影專線（Trace Path）、中控室開關配線（Control Path）與緊急火警連動對講機（Trigger Path）；工程師進廠前先看樓層導覽圖找齊機房（ROM Table），掀開防誤觸透明蓋（LAR）後才能動手設定。"
+    scope_exclusions:
+      - "不展開 ATB 訊號時序、反壓與 16-Byte Formatter 封裝（留給 Ch2 專章）"
+      - "不展開各個 Source / Link / Sink 元件內部運作細節（留給 Ch3～Ch5）"
+      - "不展開 JTAG/SWD 實體腳位波形、DAP SW-DP 狀態機與完整暫存器 bit 表（可於 L1 拆子單元深學）"
+      - "不碰 Linux CoreSight 驅動程式、sysfs 與 Device Tree 綁定（屬 Stage 2 範疇）"
+    core_mechanisms:
+      - "Debug vs Trace 本質定位：區分侵入式暫停（Debug）與全速非侵入旁錄（Trace），為何需要獨立於主匯流排的硬體觀測子系統。"
+      - "三張獨立網路分工（Trace / Control / Trigger）：資料搬運（Source→Link→Sink）、暫存器設定（External DAP vs Self-Hosted）與奈秒級硬體連動（CTI/CTM）各自職責與實體隔離。"
+      - "晶片自動探索（Discovery）：透過階層式 ROM Table 與各元件尾端 CIDR/PIDR 身分證，讓除錯端免硬編碼即可盤點 SoC 元件清單。"
+      - "控制面安全防誤觸（Software Lock 演進）：為何存取 MMIO 暫存器前存在防誤寫門閂（LAR 0xC5ACCE55），以及 Armv8.4 後 PE 與外部系統 IP 的鎖定差異。"
+    context_links:
+      - "本單元為 Stage 1 總起點，承接前置基礎「MMIO / System Register」與「同步匯流排觀念」，替全書建立三條通道的全局座標系。"
+      - "轄下 3 個 L1 子單元分別深挖「三通道細部分工」、「ROM Table / CIDR / PIDR 結構」與「LAR 版本演進」，本單元聚焦三者如何串成「先找元件→再解鎖控制→最後啟動資料與觸發通道」的完整心智模型。"
+      - "讀完本單元後，Ch2 將專攻 Trace Path 的底層 ATB 傳輸協定，Ch6 將把三條通道與安全認證串成完整啟停生命周期。"
+    practical_applications:
+      - "拿到任何一份未知 SoC 的 CoreSight 架構方塊圖時，能在 3 分鐘內分清哪些線是資料流、哪些線是控制流、哪些是觸發連動。"
+      - "在晶片 Bring-up 階段建立正確的排查次序：先確認控制面供電/時脈/探索成功，再解鎖設定，最後才排查 Trace 資料流。"
+    common_misconceptions:
+      - "誤把 CoreSight 當成單一元件或一條單一匯流排，沒意識到它是由資料、控制、觸發三套正交網路構成的架構框架。"
+      - "以為外部探針與晶片內 Linux 軟體都是走完全相同的路徑、受完全相同的鎖定規則限制。"
+      - "誤以為 ROM Table 已經把整顆晶片的 ATB 接線拓撲都記錄好了。"
+    learning_objectives:
+      - "能不看圖說出 Trace / Control / Trigger 三張網路各自傳什麼、為何必須獨立。"
+      - "能串聯「自動探索（ROM Table）→ 權限解鎖（LAR/OSLAR）→ 控制面啟動資料與觸發面」的整體運作順序。"
+    concepts:
+      - slug: cs-three-paths
+        title: "三種通道思維：Trace / Control / Trigger Path"
+        summary: "把複雜的 SoC 除錯系統拆成三張獨立網路：搬運封包的資料通道（ATB）、讀寫暫存器的控制通道（External DAP vs Self-Hosted）、奈秒級硬體連動的觸發通道（CTI/CTM），建立看懂任何 SoC 除錯拓撲的核心濾鏡。"
+        analogy: "Debug 是手術室麻醉暫停（會干擾）；Trace 是高速公路測速攝影機＋行車記錄器（全速零干擾）。整個系統由「水管（Trace ATB）」、「開關面板（Control）」與「火警對講機（Trigger CTI）」三套獨立線路組成。"
+        scope_exclusions:
+          - "不展開 ATB 單一訊號線握手時序與 Flush 機制（留給 Ch2）"
+          - "不深入 JTAG/SWD 實體層協定或 DAP DP/AP 內部暫存器 bit 定義（可另開子單元深學）"
+          - "不展開 CTI/CTM 暫存器映射細節（留給 Ch6）"
+        core_mechanisms:
+          - "非侵入式追蹤動機（Debug vs Trace）：釐清 Halting Debug 的時序干擾痛點，以及為何 Trace 資料流必須與 CPU 主資料匯流排實體分離。"
+          - "資料通道（Trace Path）：由 Source → Link → Sink 構成單向高頻寬封包管線（走獨立 ATB，或 ARMv9 ETE→TRBE 直寫記憶體）。"
+          - "控制通道（Control Path）：區分 External Debug（外接 JTAG/SWD 經 DAP [DP+AP] 走 Debug APB）與 Self-Hosted Debug（晶片內 CPU 經 MMIO 或 System Register 自控），以及 CPU 死當後兩者的存活性差異。"
+          - "觸發通道（Trigger Path）：CTI/CTM 構成獨立的硬體事件神經網，在奈秒級跨元件廣播停止／暫停／標記訊號，無須 CPU 軟體介入。"
+        context_links:
+          - "承接 Ch1 全局概觀與前置基礎「MMIO vs System Register」，是整套 Stage 1 所有元件歸類的基礎座標。"
+          - "為右側兄弟單元「ROM Table（跑在 Control Path 上）」與「LAR（保護 Control Path 寫入）」交代控制面背景，並銜接 Ch2（Trace Path 協定）與 Ch6（Trigger Path 實戰）。"
+        practical_applications:
+          - "閱讀任何全新 SoC 除錯拓撲圖時，先用三色筆把三條通道分開，就不會被密密麻麻的連線搞混。"
+          - "理解為何 CPU 死當後外部探針仍可透過 DAP 的 AXI-AP/APB-AP 撈取現場狀態。"
+        common_misconceptions:
+          - "誤以為 CoreSight Trace 資料與設定暫存器走同一條匯流排。"
+          - "混淆 Debug（暫停 CPU、具干擾性）與 Trace（全速旁錄、非侵入性）。"
+          - "誤以為只要 Debug 電源有電就能透過 Control Path 讀寫暫存器，忽略目標元件同步電路仍需 Clock 與釋放 Reset。"
+        learning_objectives:
+          - "能不用看圖，清楚區分 Trace / Control / Trigger 三條通道各自傳什麼、由誰發起。"
+          - "能區分 External Debug（經 DAP）與 Self-Hosted Debug（MMIO / System Register）的適用時機與存活性差異。"
+
+      - slug: cs-rom-table-id
+        title: "ROM Table 與元件身分證（CIDR / PIDR）"
+        summary: "拆解 CoreSight 在 Control Path 上的硬體自動探索機制：如何透過唯讀位址清單（ROM Table）與每個元件 4KB 空間尾端的標準身分暫存器（CIDR / PIDR），讓除錯端免硬編碼就盤點整顆 SoC 元件，並釐清它『查不到什麼』。"
+        analogy: "ROM Table 就像整棟大樓一樓的樓層導覽圖，指向每一間房間（元件位址偏移）；走到門口看門牌（0xFD0–0xFFC 的 PIDR/CIDR），就知道裡面住的是 ETM、Funnel 還是 TMC——但導覽圖上沒畫牆內冷氣水管（ATB）是怎麼互連的。"
+        scope_exclusions:
+          - "不逐 bit 背誦全部 PIDR0–PIDR7 與 JEP106 廠商續碼表的完整編碼計算"
+          - "不深入 Linux Device Tree / ACPI 如何補齊拓撲連線的軟體實作（屬 Stage 2）"
+          - "不展開暫存器寫入解鎖規則（留給同章兄弟單元 LAR）"
+        core_mechanisms:
+          - "階層式 ROM Table 定位法：每個項目存放相對於自身基底位址的 Signed Offset 與 Present/Format 旗標，可巢狀指向子叢集 ROM Table（Class 0x1）或最終 CoreSight 元件（Class 0x9）。"
+          - "4KB 尾端標準門牌（CIDR 0xFF0–0xFFC）：Component ID 先判定這塊位址空間是不是合法 CoreSight 類別（Class 0x9）或另一張 ROM Table（Class 0x1），避免誤讀亂碼。"
+          - "細部型號辨識（PIDR 0xFD0–0xFEC ＋ DEVTYPE / DEVARCH）：Peripheral ID 標明設計商（ARM JEP106）、IP 型號與版本，結合 DEVTYPE/DEVARCH 精準識別它是 ETMv4、ETE、Funnel 還是 TMC。"
+          - "探索機制的能力邊界：ROM Table 跑在 Control Path 上，只提供「有哪些元件、位址在哪裡」，完全不包含 ATB 匯流排或 CTI 的實體連線拓撲。"
+        context_links:
+          - "承接上一個單元「Control Path（DAP / MMIO 位址空間）」，解釋除錯器連上 Debug APB 後做的第一件事。"
+          - "為下一個單元「LAR 軟體鎖」鋪路（先靠 ROM Table 找到元件基底位址，才知道要對哪裡解鎖與設定），也說明為何系統級整合仍需外部拓撲描述（如 SoC 文件或後續 Stage 2 的 Device Tree）。"
+        practical_applications:
+          - "JTAG/SWD 探針接上新晶片時，自動掃描整顆 SoC 找出所有核心與 Trace 元件。"
+          - "SoC Bring-up 時驗證某個叢集的 Debug APB 通道是否打通、元件是否上電釋放 Reset。"
+        common_misconceptions:
+          - "誤以為 ROM Table 已經記錄誰的 ATB 線接到誰（事實上 ROM Table 只提供元件清單與位址，不含 ATB 連線拓撲）。"
+          - "以為整顆 SoC 只會有一張單層 ROM Table（大型多叢集 SoC 常見多層巢狀 ROM Table）。"
+          - "誤以為 ROM Table 存在主記憶體 DRAM 裡（它是晶片設計時固定寫死在 Debug 位址空間的硬體唯讀表）。"
+        learning_objectives:
+          - "能說出 ROM Table 與 CIDR/PIDR 各自解決什麼問題，以及掃描遞迴是如何進行的。"
+          - "能清楚指出 ROM Table 無法提供什麼資訊（ATB/CTI 實體連線拓撲）。"
+        depends_on: [cs-three-paths]
+
+      - slug: cs-lar-software-lock
+        title: "Lock Access Register（LAR 0xC5ACCE55）與版本演進"
+        summary: "拆解 CoreSight 控制面防止軟體誤寫的軟體門閂機制（LAR / LSR），釐清它對 External Debug vs Self-Hosted 存取的差別作用，並精準校正 Armv8.4（FEAT_Debugv8p4）之後 PE 內部除錯元件與系統級 CoreSight IP 的重大架構演進。"
+        analogy: "像核電廠控制台的透明防誤觸蓋子：平常蓋著避免野指針誤寫毀掉除錯狀態，要改設定前先對 LAR 敲入通關密語 0xC5ACCE55（諧音 CS ACCESS）才能打開；但新世代核心（Armv8.4+）已把核心內部的透明蓋取消，改由更高層級的鑰匙門禁把關。"
+        scope_exclusions:
+          - "不深入四把硬體安全認證鎖（DBGEN/NIDEN/SPIDEN/SPNIDEN）與完整 TrustZone 權限矩陣（留給 Ch6 專門單元）"
+          - "不展開 Linux 驅動內 `CS_UNLOCK` / `CS_LOCK` 巨集的實作細節（屬 Stage 2）"
+          - "不展開 CPU 休眠保存與還原暫存器的完整電源管理流程"
+        core_mechanisms:
+          - "LAR（0xFB0）與 LSR（0xFB4）防誤寫機制：寫入魔術數字 `0xC5ACCE55` 解鎖該元件 MMIO 寫入權限，寫入其他任意值即重新上鎖；上鎖時軟體 MMIO 寫入會被硬體靜默忽略，須透過 LSR 檢查實作與鎖定狀態。"
+          - "External Debug vs Self-Hosted 差異：Software Lock 專防晶片內軟體（Memory-mapped 存取）誤寫；透過外部除錯器（External Debug 通道）存取通常不受 Software Lock 阻擋。"
+          - "Armv8.4（FEAT_Debugv8p4）關鍵版本校正：自 Armv8.4 起架構已正式廢棄 Processing Element（PE）內部除錯元件的 Software Lock（如 EDLAR 不再實作），改由 OS Lock（OSLAR_EL1）與安全控制暫存器（如 MDCR_EL3）把關。"
+          - "系統級外部 CoreSight IP 現況：Funnel、Replicator、TMC、CTI 等外部系統元件是否實作 LAR，仍取決於各 IP 世代（SoC-400 vs SoC-600）實作規格，不能一概假設全部取消或全部必解。"
+        context_links:
+          - "承接上一個單元「ROM Table（找到元件 MMIO 位址）」，解答『找到暫存器位址卻寫不進去』的第一關。"
+          - "與 Ch6「安全認證四把鎖與 OS Lock」形成權限分層對照：LAR 只防軟體誤寫，OS Lock 管休眠／開機恢復，四把認證鎖則是最高權限的硬體門禁。"
+        practical_applications:
+          - "排查「為什麼寫入 TMC/Funnel 暫存器後讀回來還是 0」時，第一時間檢查 LSR 鎖定狀態與是否需要解 LAR。"
+          - "閱讀新舊兩代 ARM TRM 或除錯腳本時，能一眼辨別為何 ARMv9 PE 腳本裡沒有寫 EDLAR。"
+        common_misconceptions:
+          - "誤以為所有最新 ARMv9 PE 除錯暫存器都還必須寫 EDLAR 0xC5ACCE55（Armv8.4 FEAT_Debugv8p4 已將 PE 內部 Software Lock 廢棄）。"
+          - "混淆 Software Lock（LAR，防野指針誤寫）與 OS Lock（OSLAR，用於休眠前後狀態保存與保護）。"
+          - "誤以為解開 LAR 就代表拿到所有硬體權限（若底層 DBGEN/NIDEN 未開仍無法生效）。"
+        learning_objectives:
+          - "能解釋 LAR 0xC5ACCE55 的設計目的、對 External vs Self-Hosted 存取的影響，以及 Armv8.4 後的演進差異。"
+        depends_on: [cs-rom-table-id]
+
+  # =========================================================================
+  # Chapter 2
+  # =========================================================================
+  - chapter_num: 2
+    slug: ch2-atb-protocol-framing
+    title: "ATB 匯流排協定與資料封裝（核心必讀）"
+    reference_hint: "CoreSight Arch Spec v3.0 & AMBA ATB Protocol Spec (IHI0032)"
+    summary: "用 15 分鐘掌握 CoreSight 資料通道（Trace Path）的共通物理語言——AMBA ATB 協定：一條單向無位址的串流匯流排，如何同時解決「下游塞車反壓」、「停止前排空殘留資料」與「多核封包混流不亂碼」三大硬體難題。"
+    analogy: "把 ATB 想成一條專運快遞包裹的高速輸送帶：交接靠雙手確認防塞車（ATVALID/ATREADY），收工前拉一次反向清空開關把帶上殘貨掃進倉庫（AFVALID/AFREADY），而多條產線共車則靠 7-bit 條碼（ATID）＋裝箱索引卡（16-Byte Formatter）確保拆箱零誤差。"
+    scope_exclusions:
+      - "不展開 ETM/ETE 或 STM 內部如何壓縮產生 payload（留給 Ch3 Trace Sources）"
+      - "不展開 Funnel / Replicator / Async Bridge 的路由與跨電源域實作（留給 Ch4 Trace Links）"
+      - "不展開 ATB 全部輔助腳位電氣時序規範與進階同步訊號（SYNCREQ 等細節留待需要時拆子單元）"
+    core_mechanisms:
+      - "ATB 匯流排定位：專為單向串流資料設計、無位址線（Address-less）的 AMBA 協定，只傳送 ATDATA、ATBYTES 與 7-bit ATID。"
+      - "前向流控（ATVALID / ATREADY）：硬體反壓（Backpressure）如何從下游逐級往上傳遞，成為理解多核掉封包與 FIFO Overflow 的根源。"
+      - "反向排空（AFVALID / AFREADY）：為何停止錄製時必須由下游發起反向 Flush，將整條管線緩衝殘留安全推入 Sink。"
+      - "多源身分與無損打包（7-bit ATID ＋ 16-Byte Formatter）：如何讓多核與系統事件共享同一條 ATB 與單一緩衝區，卻仍能 100% 無損拆回各源串流。"
+    context_links:
+      - "承接 Ch1「Trace Path」概念與前置「Valid/Ready 握手基礎」，正式把『水管』放大看清內部物理訊號規則。"
+      - "轄下 3 個 L1 子單元分別深挖「握手與反壓」、「Flush 排空時序」與「ATID＋16-Byte Frame 拆裝演練」，本單元負責建立三者如何組成完整傳輸契約的全局視野。"
+      - "本章是 Ch4（Funnel/Replicator 反壓）、Ch5（TMC 緩衝模式）與 Ch6（開關黃金順序）的核心地基。"
+    practical_applications:
+      - "所有 Trace 異常（掉封包、尾段消失、解碼亂碼）都能直接映射回本章三大機制之一來秒速定界。"
+    common_misconceptions:
+      - "把 ATB 誤想成帶位址線的 AXI/APB 匯流排（ATB 沒有地址概念，純粹是帶身分標籤的串流管道）。"
+      - "以為把 Source 停掉就能立刻關掉 Sink，忽略資料與 Flush 是兩個方向相反的握手流程。"
+      - "誤以為 Sink 存進記憶體的是原始 ETM 位元組拼接，忽略 Formatter 16-Byte 封裝層。"
+    learning_objectives:
+      - "能串聯 ATVALID/ATREADY、AFVALID/AFREADY 與 ATID/Formatter 三大機制，說明 ATB 如何在正常傳輸、擁塞與停錄三個情境維持資料完整。"
+    concepts:
+      - slug: cs-atb-handshake
+        title: "ATB 握手與反壓（ATVALID / ATREADY Backpressure）"
+        summary: "從訊號層徹底搞懂 AMBA ATB 最核心的同步傳輸握手規則（ATVALID / ATREADY / ATDATA / ATBYTES），並推演下游來不及接收時，反壓如何沿管線倒灌並引發 Source FIFO 溢位或掉封包。"
+        analogy: "像工廠輸送帶的雙手交接：上游舉手喊『我有貨（ATVALID=1）』，必須等到下游也舉手喊『我接得住（ATREADY=1）』的那個時脈邊緣，資料才算交接完成；下游不舉手，整條輸送帶就反壓塞車。"
+        scope_exclusions:
+          - "不展開停錄排空的 AFVALID/AFREADY 訊號（留給同章兄弟單元 ATB Flush）"
+          - "不展開 16-Byte Formatter 封裝位元計算（留給同章兄弟單元 ATID & Formatter）"
+          - "不展開跨時脈域非同步橋接器（Async Bridge）與斷電 Bus Hang 機制（留給 Ch4）"
+        core_mechanisms:
+          - "有效傳輸條件：只有在時脈上升緣同時滿足 `ATVALID=1` 且 `ATREADY=1`，一筆 ATB 資料（ATDATA＋有效位元組數 ATBYTES＋來源標籤 ATID）才算完成交接。"
+          - "不變性契約與硬體反壓（Backpressure）：當上游已拉高 `ATVALID=1` 而下游拉低 `ATREADY=0` 時，上游必須鎖住 ATDATA/ATBYTES/ATID 與 ATVALID 不變直到交接完成，反壓會一級級傳回上游 Link 與 Source。"
+          - "背壓極限與溢位後果：Source（如 ETM/ETE）內部僅有小型緩衝 FIFO；若反壓時間過長將 FIFO 填滿，硬體只能丟棄封包並插入 Overflow 標記（或在開啟 Stall 模式時被迫拖慢 CPU 執行）。"
+          - "為何開啟順序不能反：若 Downstream Link/Sink 尚未就緒（ATREADY=0），先啟動 Source 會讓最初始封包瞬間遭遇反壓並快速溢位。"
+        context_links:
+          - "承接前置「Valid/Ready 基礎」與 Ch1「Trace Path」，是整個資料流物理行為的起點。"
+          - "直接支撐右側兄弟單元「ATB Flush」，以及 Ch4「Funnel 仲裁反壓 / Replicator 閒置埠反壓」與 Ch6「開關黃金順序」。"
+        practical_applications:
+          - "從物理訊號層解釋為什麼高吞吐多核追蹤會出現 Trace Overflow 或掉封包。"
+          - "配合互動實驗台逐 Cycle 觀察下游拉低 ATREADY 後，上游 FIFO 水位如何上升至溢位。"
+        common_misconceptions:
+          - "以為 ATVALID=1 就會把資料硬塞給下游（忽略 ATREADY 握手規則）。"
+          - "誤把短暫 ATB 反壓等同於系統匯流排永久死鎖（Bus Hang）。"
+          - "以為反壓一定會讓 CPU 卡死（多數系統預設不開 CPU Stall，而是讓 ETM 掉封包並標記 Overflow）。"
+        learning_objectives:
+          - "能畫出 ATVALID/ATREADY 的握手時序，並推演下游拉低 ATREADY 數個週期後上游 FIFO 的連鎖反應。"
+        depends_on: [cs-three-paths]
+
+      - slug: cs-atb-flush
+        title: "ATB Flush 排空機制（AFVALID / AFREADY）"
+        summary: "拆解停止追蹤時由下游向上游發起的反向排空握手（AFVALID / AFREADY），看清管線各級緩衝與 Formatter 內殘留位元組如何被安全沖進終點 Sink，以及略過 Flush 的具體災情。"
+        analogy: "關水龍頭（停 Source）後，長長的水管裡還留著最後幾公升水——尤其是當機前最關鍵的最後幾微秒！必須打開「沖水開關（AFVALID）」，等整條管線把殘水排乾並回報『排空完成（AFREADY）』才能關水桶。"
+        scope_exclusions:
+          - "不深入 Formatter 內部 16-Byte 封包欄位編碼細節（留給兄弟單元 ATID & Formatter）"
+          - "不展開完整系統級開關機與 CTI 自動觸發 Flush 腳本（留給 Ch6 整合）"
+          - "不展開多電源域休眠時的 Q-Channel 隔離時序（留給 Ch4 Async Bridge）"
+        core_mechanisms:
+          - "反向發起方向：與資料流（Source→Sink）相反，Flush 由終點 Sink 拉高 `AFVALID=1` 向上游請求排空，並由上游逐級回報 `AFREADY=1` 確認排空完畢。"
+          - "多級管線匯聚排空規則：沿途每個 Link（Replicator、Funnel、ETF）收到 AFVALID 後須往所有活躍上游轉傳，同時將自身管線暫存器與緩衝資料透過正常 ATVALID/ATREADY 推出，必須等所有上游都回報 AFREADY 且自身清空後，才向 Sink 拉高 AFREADY。"
+          - "Formatter 尾段對齊：Sink 端 Formatter 可能還攢著未滿 16-byte 的殘留位元組，Flush 會強制補齊並寫出最後一個完整 16-byte Frame。"
+          - "略過 Flush 的災情：直接關閉 Sink 會造成尾段資料截斷（往往正是當機前最後數微秒）、最後一個 16-byte Frame 殘缺無法解碼，甚至讓上游未清空管線處於異常狀態。"
+        context_links:
+          - "承接上一個單元「ATVALID/ATREADY（資料前向推進靠這套）」，補齊管線停止時的反向清空機制。"
+          - "直接為 Ch4「Async Bridge 斷電前排空」與 Ch6「關閉順序（停 Source → Flush → 關 Link/Sink）」提供物理依據。"
+        practical_applications:
+          - "理解為何所有 CoreSight 停止流程都必須「停 Source → 發起並等待 Flush 完成 → 才關 Link 與 Sink」。"
+          - "定位「為什麼當機前最後幾條指令總是沒錄到」的典型排查點。"
+        common_misconceptions:
+          - "以為把 Source 停掉的那一瞬間，所有已產出的封包就已經抵達 DRAM。"
+          - "搞反 AFVALID 的傳遞方向（它是下游→上游請求，AFREADY 是上游→下游回報）。"
+          - "以為拉高 AFVALID 一拍就能立刻收工，忘記必須持續等到 AFREADY=1 才算排空完成。"
+        learning_objectives:
+          - "能完整追蹤 AFVALID 與 AFREADY 在 Source → Funnel → Sink 鏈路上的握手流程。"
+        depends_on: [cs-atb-handshake]
+
+      - slug: cs-atid-and-formatter
+        title: "7-bit ATID 與 Trace Formatter（16-Byte Frame 封裝）"
+        summary: "拆解多核心與多事件源共用單一 ATB 匯流排與單一 Sink 時，如何靠 7-bit ATID（0x01–0x6F）標記封包身分，並透過 Sink 端 Trace Formatter 的 16-Byte Frame 交錯編碼讓事後解碼 100% 無損還原。"
+        analogy: "多條生產線的包裹共搭一台貨車：每個包裹貼上 7-bit 條碼（ATID），裝車員（Formatter）把每 15 個格子裝貨或放『換發貨人通知卡』，最後第 16 格當索引紙條記錄前面哪幾格被貼了通知卡、補回被借走的最低位元！"
+        scope_exclusions:
+          - "不深入 ETM/ETE Payload 內部封包解碼格式（留給 Ch3）或 OpenCSD 解碼函式庫程式碼（屬 Stage 2）"
+          - "不展開 Formatter Bypass 模式與進階觸發標記（Trigger ID 0x7D）的冷門細節"
+          - "不展開 ARMv9 TRBE 單核直寫架構（留給 Ch5，屆時會對比為何 TRBE 免 Formatter）"
+        core_mechanisms:
+          - "7-bit ATID 有效範圍與唯一性：有效範圍為 `0x01–0x6F`（`0x00` 保留作空閒/無效，`0x70–0x7F` 保留作特殊/觸發用途）；每條共用同一條 ATB 的 Source 必須由控制面配置唯一 ATID，衝突會直接導致解碼亂碼。"
+          - "16-Byte（128-bit）Frame 雙重編碼結構：前 15 bytes（byte[0]..byte[14]）交錯放置資料與 ID 變更標記；其中偶數位置（0, 2, …, 14）的 `bit[0]` 被借用作類型旗標——`1` 代表該 byte 的 `bit[7:1]` 是新 ATID，`0` 代表該 byte 是資料（其真實 bit[0] 暫存至輔助位元組）。"
+          - "第 16 Byte（Auxiliary Byte, byte[15]）還原鑰匙：8 個 bits 對應前面 8 個偶數位置（含奇數配對生效時機控制），把被借走的資料 `bit[0]` 精準還原，或在切換新 ID 時指示新 ID 從下一個 byte 還是隔一個 byte 生效。"
+          - "無損拆解閉環：解碼器每讀滿 16 bytes 就先查 byte[15]，逐格判斷『換身分還是還原資料 bit[0]』，把交錯流 100% 無損分拆回各個 ATID 的獨立位元組串流。"
+        context_links:
+          - "承接上兩單元「ATB 傳輸與 Flush」，說明 ATB 線上的 `ATID[6:0]` 在終點 Sink 如何落地成記憶體位元組。"
+          - "銜接 Ch4「Funnel 只合流不貼 ID / Replicator 依 ATID Filter 分流」以及 Ch5「ARMv9 TRBE 為何因單核專屬而不需要 Formatter」。"
+        practical_applications:
+          - "配合互動工坊手工演練兩顆核心交錯封裝，徹底消除對記憶體 dump 原始 Trace 檔案的黑箱感。"
+          - "除錯多核解碼亂碼時，迅速檢查是否發生 ATID 重複或忘記開啟 Formatter 解包。"
+        common_misconceptions:
+          - "誤以為 Sink 直接把原始 ETM 位元組接在一起存進 RAM，忘記中間有 16-Byte Formatter 封裝層。"
+          - "以為 ATID 可以任意填 0x00 或 0x7F（超出 0x01–0x6F 有效範圍會違反協定或被誤判為特殊控制碼）。"
+          - "誤以為每傳 1 byte 資料就要額外浪費 1 byte 存 ATID（Formatter 只在切換來源時插入 ID 標記，空間開銷極低）。"
+        learning_objectives:
+          - "能手工把兩顆不同 ATID 核心送出的幾個位元組，說明 Formatter 如何封進 16-Byte Frame 以及解碼器如何無損拆回。"
+        depends_on: [cs-atb-handshake]
+
+  # =========================================================================
+  # Chapter 3
+  # =========================================================================
+  - chapter_num: 3
+    slug: ch3-trace-sources
+    title: "Trace Sources — 資料怎麼產生"
+    reference_hint: "ARMv9-A ARM (ETE Overview), CoreSight Arch Spec v3.0 (Timestamping) & STM Spec"
+    summary: "用 15 分鐘建立 Trace 系統「資料源頭」的全局架構觀：面對 GHz 等級的多核晶片，硬體如何分工讓指令追蹤（ETM/ETE）極致壓縮、讓軟體/周邊事件追蹤（STM/STP）低干擾補位，並靠全域時間戳（TSGEN）把多源非同步資料對齊回同一條因果時間軸。"
+    analogy: "拍一部大型現場紀錄片：每顆 CPU 裝一台只記『轉彎方向』的極簡行車記錄器（ETM/ETE），各軟體模組配一把自報進度的條碼槍（STM），全場牆上掛一面所有人同步對時的超大電子跑錶（TSGEN），事後剪輯室就能精準拼回全場真相。"
+    scope_exclusions:
+      - "不背誦 ETMv4 / ETE 或 MIPI STP 的逐位元封包編碼表（交給解碼器處理，無須手背）"
+      - "不展開下游 ATB 匯流路由與記憶體儲存細節（留給 Ch4 與 Ch5）"
+      - "不展開 Linux `perf` 錄製指令與 OpenCSD 解碼流程（屬 Stage 2）"
+    core_mechanisms:
+      - "源頭雙軌互補設計：被動硬體指令旁錄（ETM/ETE，看清每條執行分支）vs 主動軟體/周邊打點（STM，低干擾標記高階系統狀態）。"
+      - "極致頻寬壓縮哲學：為何 GHz CPU 不可能存下原始機器碼，只能記錄控制流變化點（Waypoints / Atoms）並靠事後配合 ELF Binary 還原。"
+      - "多核因果對齊難題：不同源頭經過不同層級的緩衝與反壓，抵達 Sink 的先後順序≠實際發生順序，必須靠單一全域單調計數器（TSGEN）廣播校準。"
+      - "從 ETMv4 到 ARMv9 ETE 的控制面演進：從早期 MMIO＋ATB 邁向純 CPU System Register 控制，並為直連同核 TRBE 鋪路。"
+    context_links:
+      - "承接 Ch2「ATB 協定與 7-bit ATID」，說明是誰在管線最前端源源不絕地產出帶 ATID 的封包。"
+      - "轄下 3 個 L1 子單元分別深挖「ETM/ETE 壓縮還原」、「STM/STP 系統事件」與「TSGEN 全域時間戳」，本單元聚焦三者在全晶片觀測上的互補定位。"
+      - "銜接 Ch4（這些源頭如何透過 Funnel 匯流）與 Ch5（ARMv9 ETE 如何雙軌對接 TRBE 或傳統 ATB）。"
+    practical_applications:
+      - "面對不同除錯問題（如指令級異常 vs OS 排程卡頓 vs 多核 Race Condition），能迅速判斷該開 ETM/ETE、STM 還是兩者搭配 TSGEN。"
+    common_misconceptions:
+      - "以為打開硬體追蹤就會把每個 Cycle 的所有暫存器值與指令碼全部存起來。"
+      - "以為先寫進記憶體緩衝區的封包就一定比後寫進的更早發生。"
+      - "混淆指令追蹤器（ETM/ETE）與系統事件追蹤器（STM）的適用場景。"
+    learning_objectives:
+      - "能說清 ETM/ETE、STM 與 TSGEN 在系統追蹤中的角色分工，以及為何三者缺一不可。"
+    concepts:
+      - slug: cs-etm-ete-compression
+        title: "CPU 指令追蹤（ETMv4 / ARMv9 ETE）的極致壓縮與還原"
+        summary: "拆解 GHz 處理器如何在幾乎不拖慢執行速度且不爆頻寬的前提下，只記錄控制流關鍵分岔點（Atom / Waypoint / Exception）與定期同步點（Sync），事後再搭配程式 Binary 100% 還原完整執行軌跡。"
+        analogy: "導航記錄你開車路線不需要每秒拍一張 4K 照片，只要記『從哪個起點出發（Sync）、遇到每個十字路口向左還是向右（Atom E/N）』，事後拿著同一張地圖（ELF Binary）就能 100% 重畫整趟軌跡！"
+        scope_exclusions:
+          - "不背誦 ETMv4 / ETE 各類封包的 8-bit header 位元編碼格式"
+          - "不展開 Data Trace（多數應用處理器如 Cortex-A 實際不實作資料值追蹤，聚焦 Instruction Trace）"
+          - "不展開 TRBE 緩衝區寫入細節（留給 Ch5 TRBE 單元）"
+        core_mechanisms:
+          - "靜默循序＋分岔記錄：線性循序指令完全不發封包；僅在條件分支（Atom Packet: `E`=Taken / `N`=Not-Taken）、間接跳轉目標位址（Address/Waypoint）、例外中斷（Exception）與 Context ID 切換時送出極精簡封包。"
+          - "同步封包（A-Sync / I-Sync）的切入點角色：當環形緩衝區覆寫掉最舊開頭時，解碼器必須掃描到下一個完整同步封包對齊位元組邊界與當前 PC，才能開始正確重播。"
+          - "離線重播依賴地圖（Binary/ELF）：Trace 串流只含「方向與轉折」，事後解碼必須具備與執行當下完全一致的程式二進位檔（含動態載入／JIT 映像），否則無從得知中間執行了哪些指令。"
+          - "ETMv4 → ARMv9 ETE 世代差異：ETMv4 支援 MMIO 或 SysReg 控制並經 ATB 輸出；ARMv9 ETE 全面改為 CPU 專屬 System Register 控制，並可彈性選擇直連同核 TRBE 或送往共用 ATB。"
+        context_links:
+          - "承接前置「CPU 分支與例外概念」與 Ch2「ATB 反壓（說明為何壓縮率直接決定會不會 Overflow）」。"
+          - "與兄弟單元「STM」形成指令流 vs 事件流對比，與「TSGEN」結合實現多核指令對齊，並作為 Ch5「ARMv9 TRBE」的直接上游。"
+        practical_applications:
+          - "理解為何硬體指令追蹤能在不拖慢 CPU 的前提下，以平均每指令不到數 bits 的極低頻寬記錄完整執行流。"
+          - "明白為何事後解碼必須保存與實機執行完全一致的 ELF/vmlinux 二進位檔。"
+        common_misconceptions:
+          - "誤以為 ETM 會把每條執行的指令機器碼（32-bit opcode）通通寫進記憶體。"
+          - "以為只要拿到 Trace 封包本身、不需要程式 Binary 就能反組譯出完整執行指令。"
+          - "忽略 Sync Packet 間隔設定的重要性（間隔太長會讓環形覆寫後大段開頭無法對齊解碼，太短又浪費頻寬）。"
+        learning_objectives:
+          - "能對一段含迴圈與 if/else 的程式，指出哪些點會產生 ETM 封包、以及為什麼需要 Sync Packet 與對應 Binary。"
+        depends_on: [cs-atb-handshake]
+
+      - slug: cs-stm-stp
+        title: "系統事件追蹤（STM 與 STP 協定）"
+        summary: "拆解相對於被動旁錄指令的 ETM，STM 如何透過大量 Memory-mapped Stimulus Ports 讓多執行緒軟體或無 ETM 的微控制器無鎖（Lock-free）主動寫入事件，由硬體打包成 MIPI STP 封包並送進 CoreSight ATB 網路。"
+        analogy: "ETM 是偷拍全場的監視器，STM 則是給各個程式執行緒或周邊微控制器每人一把專屬條碼掃描槍（Stimulus Port）：只要往指定記憶體地址寫一筆資料，硬體自動蓋時間章打包寄出，比傳統印 Log 快上百倍且免搶鎖。"
+        scope_exclusions:
+          - "不背誦 MIPI STP v2 協定的 nibble 編碼細節與各類 opcode 表"
+          - "不展開 Linux STM class framework / ftrace 整合程式碼（屬 Stage 2）"
+          - "不重複講解 ETM 指令壓縮機制（見兄弟單元）"
+        core_mechanisms:
+          - "海量獨立 Stimulus Ports（無鎖設計）：STM 將數千個獨立 Channel 映射成不同 MMIO 位址，每個核心、執行緒或硬體加速器可獨享獨立位址直接寫入，完全避免共享緩衝區的 Spinlock 競爭。"
+          - "Guaranteed vs Invariant（或背壓取捨）：寫入 Stimulus Port 可依位址屬性選擇「保證送達（遇 ATB 滿載則等待）」或「不阻塞優先（遇滿載允許丟棄）」，兼顧即時性與完整性。"
+          - "硬體封裝 MIPI STP 封包：STM 硬體自動將寫入動作補上 Master ID、Channel ID、Payload 與可選時間戳（TSGEN），轉成 STP 封包送上共用 ATB 網路。"
+          - "與 ETM 的系統級互補：替沒有 ETM 的周邊 MCU/DSP 或高階 OS 狀態（如任務切換、驅動狀態機）提供極低干擾度標記，與 ETM 指令軌跡並排分析。"
+        context_links:
+          - "承接 Ch2「ATID / Formatter（STM 分配獨立 ATID 進 ATB）」與兄弟單元「ETM/ETE（指令級 vs 事件級互補）」。"
+          - "銜接兄弟單元「TSGEN（替 STM 事件蓋上與 ETM 同源的時間章）」與 Ch5「TRBE 權衡（說明為何即使有 ARMv9 TRBE，系統級 STM 仍需傳統 ATB→ETF/ETR）」。"
+        practical_applications:
+          - "在不能容忍 printf/UART 改變時序（Heisenbug）的即時系統中，以奈秒～微秒級開銷紀錄關鍵軟體里程碑。"
+        common_misconceptions:
+          - "把 STM 當成另一種 CPU 指令追蹤器（它只記錄軟體或周邊主動寫入 Port 的事件，不追蹤指令流）。"
+          - "以為 STM 寫 Log 跟傳統寫記憶體 ring buffer 一樣要加 mutex 鎖（獨享獨立 Port 位址即天生 Lock-free）。"
+        learning_objectives:
+          - "能比較 ETM/ETE 與 STM 在追蹤對象、觸發方式、鎖競爭與資料量上的互補定位。"
+        depends_on: [cs-atid-and-formatter]
+
+      - slug: cs-tsgen
+        title: "全域時間戳（Global Timestamp / TSGEN）多核對齊"
+        summary: "拆解為何多核共用同一個 Sink 時不能依封包抵達順序判斷先後，以及全晶片單一時間基準（TSGEN）如何廣播 64-bit 單調計數值、透過壓縮差分方式插入各源封包，還原精準跨核因果時間軸。"
+        analogy: "八台攝影機從不同角度錄影、網路傳輸快慢不一，只要全場共用同一面巨大的電子跑錶（TSGEN）並把讀數印進各自畫面，剪輯師就能精準對出『Core 0 改變數後 50ns，Core 1 讀到舊值』。"
+        scope_exclusions:
+          - "不深入系統通用計時器（ARM Generic Timer）的完整暫存器規格與 OS 時鐘校時演算法"
+          - "不展開時間戳封包內部的 Gray Code 轉換電路與跨時脈域同步器 RTL 設計"
+          - "不展開 OpenCSD 離線時間戳內插軟體實作（屬 Stage 2）"
+        core_mechanisms:
+          - "抵達順序失真根因：不同 Core 的 ETM 與 STM 經過不同層數的 Local/Main Funnel、不同程度的反壓與 FIFO 駐留時間，先到達 RAM 的封包未必更早發生。"
+          - "單一全域單調基準（TSGEN）：全晶片共享同一組 64-bit 單調遞增計數器（常與系統計時器同源），同步廣播給所有 ETM/ETE 與 STM，消除各核獨立時脈偏移與 DVFS 變頻漂移。"
+          - "頻寬節省策略（周期＋壓縮差分）：並非每條指令都附帶完整 64-bit 時間戳，各 Source 僅依事件或固定間隔插入時間戳，且常只送出與上一筆不同的低位元差異。"
+          - "跨核因果還原：事後解碼器把各 ATID 串流各自解出後，依據共通 TSGEN 刻度將多顆 CPU 與 STM 事件重新排進同一條真實物理時間線。"
+        context_links:
+          - "承接同章前兩單元「ETM/ETE」與「STM」，解決多源並存時的時間對齊難題。"
+          - "與 Ch4「多層 Funnel 與 Async Bridge 延遲差異」呼應，解釋為何硬體路徑不對稱必然需要 TSGEN。"
+        practical_applications:
+          - "分析多核 Race Condition、跨核中斷延遲（Interrupt Latency）與 CPU/周邊協作時序瓶頸。"
+        common_misconceptions:
+          - "誤以為先抵達 RAM 緩衝區的封包一定比後抵達的封包更早發生（忽略各路徑緩衝與仲裁延遲差異）。"
+          - "誤以為每條 CPU 指令都會各自帶一個 64-bit 時間戳（頻寬會瞬間爆炸；實際是定期或事件觸發插入壓縮時間戳）。"
+          - "誤以為可以直接拿個別 CPU 的本地 Cycle Counter 當跨核絕對時間（各核頻率會因 DVFS 獨立升降）。"
+        learning_objectives:
+          - "能解釋為什麼多核共用同一個 Sink 時，單靠封包抵達順序無法判斷跨核事件先後，必須仰賴 TSGEN。"
+        depends_on: [cs-etm-ete-compression, cs-stm-stp]
+
+  # =========================================================================
+  # Chapter 4
+  # =========================================================================
+  - chapter_num: 4
+    slug: ch4-trace-links
+    title: "Trace Links — 路由、匯流與跨區隔離"
+    reference_hint: "CoreSight SoC-600 TRM (ATB Funnel, Replicator, Async Bridge, Upsizer/Downsizer)"
+    summary: "用 15 分鐘看懂 Trace 資料從多個 Source 抵達終點 Sink 之間的『高速公路立交網』：Funnel 如何分層合流、Replicator 如何按條碼分流並避開死埠反壓，以及 Async Bridge 如何跨時脈／電源域防止單核休眠把整顆晶片 Trace 匯流排卡死。"
+    analogy: "城市級供水與高架橋網：支線交流道先匯流（Local/Main Funnel）、Y 型分流閥依條碼分道並關緊不用的出口（Replicator）、跨行政區與停電區之間裝設減壓隔離閥（Async Bridge），確保資料流得通又不會一區斷電拖垮全城。"
+    scope_exclusions:
+      - "不背誦 Funnel/Replicator 完整暫存器偏移表與 Q-Channel 四態詳細狀態機圖"
+      - "不展開下游 Sink（ETF/ETR/TPIU/TRBE）的記憶體寫入機制（留給 Ch5）"
+      - "不展開 Linux Device Tree Graph 節點（in-ports/out-ports）軟體描述（屬 Stage 2）"
+    core_mechanisms:
+      - "多進一出合流（Funnel 兩層拓撲）：以 Port Enable 與優先權仲裁合併多條 ATB，並拆成 Cluster Local Funnel ＋ System Main Funnel 兼顧繞線成本與獨立電源域。"
+      - "一進多出分流（Replicator ＋ ATID Filter）：讓單一串流能彈性送往不同終點（片內 TMC 或片外 TPIU），核心紅線是「未使用的出口必須全部遮蔽 ID，否則會製造反壓」。"
+      - "物理位寬與跨區隔離（Upsizer / Downsizer / Async Bridge）：解決不同位寬匯流排銜接、跨時脈域亞穩態（CDC），以及跨電源域斷電前排空隔離防 Bus Hang。"
+      - "反壓與 Flush 的逐級傳導：所有 Link 都是 ATVALID/ATREADY 與 AFVALID/AFREADY 的中繼節點，任一節點設定錯誤或斷電未隔離都會連鎖影響整條鏈路。"
+    context_links:
+      - "承接 Ch2「ATB 握手/Flush/ATID」與 Ch3「多個 Source」，說明多路封包如何在實體 SoC 上被安全路由。"
+      - "轄下 3 個 L1 子單元分別深挖「Funnel 兩層架構」、「Replicator 與反壓陷阱」與「Async Bridge 跨區防卡死」。"
+      - "下游直接對接 Ch5「Trace Sinks」，且是 Ch6「開關黃金順序」中必須按順序開關的中繼層。"
+    practical_applications:
+      - "排查「為什麼某顆 Core 的 ETM 開了卻一筆資料都沒進 ETR」時，能沿著 Local Funnel → Async Bridge → Main Funnel → Replicator 逐段檢查。"
+    common_misconceptions:
+      - "以為 Funnel 會替封包貼上 ATID，或以為 Replicator 不用的出口放著不管就沒事。"
+      - "以為 ATB 只是純連線，忽略跨核心叢集時脈與電源域斷電時會引發全線 Bus Hang。"
+    learning_objectives:
+      - "能從多核 SoC 全局視角說明 Funnel、Replicator 與 Async Bridge 各自解決的實體路由與隔離問題。"
+    concepts:
+      - slug: cs-funnel
+        title: "Funnel（多進一出匯流器）與兩層架構"
+        summary: "拆解 ATB Funnel 如何透過 Port Enable 與 Priority 仲裁把多條上游串流合併為單一輸出，以及大型多叢集 SoC 為何刻意採「Cluster Local Funnel → System Main Funnel」兩層設計。"
+        analogy: "高速公路的多線道交流道：每個入口匝道有獨立閘門（Port Enable）與紅綠燈放行權重（Priority）；大型城市會先把同一區的小路匯進區域高架（Local Funnel），再統一接上跨城主幹道（Main Funnel）。"
+        scope_exclusions:
+          - "不深入 Funnel 內部加權輪詢（Hold-time counter）暫存器逐位元細節"
+          - "不展開下游一進多出分流（留給同章兄弟單元 Replicator）"
+          - "不展開跨電源域隔離橋細節（留給同章兄弟單元 Async Bridge）"
+        core_mechanisms:
+          - "Port Enable 與優先權仲裁：每個 Slave Input Port（典型最多 8 埠）有獨立開關與優先權權重；當多埠同時拉高 `ATVALID=1` 時，仲裁器選定勝出埠透傳，未選中埠會暫時收到 `ATREADY=0`（反壓）。"
+          - "透明透傳 ATID（不負責貼標籤）：Funnel 只做時間分割多工合流，原封不動保留每筆交易原本的 7-bit ATID；上游各 Source 若 ATID 撞號，Funnel 不會察覺。"
+          - "Local ＋ Main 兩層架構動機：先在 CPU Cluster 內部用 Local Funnel 匯聚該叢集所有 ETM，再拉單一主幹（常搭配 Upsizer 與 Async Bridge）進系統級 Main Funnel 與 STM 合流——大幅降低跨晶片長繞線面積，並讓單一 Cluster 斷電時更容易統一隔離。"
+          - "Flush 匯聚責任：收到下游 AFVALID 時，必須轉傳給所有已啟用的 Slave Port，等全部上游都回應 AFREADY 且自身暫存清空才向上游結束並回報下游。"
+        context_links:
+          - "承接 Ch2「ATB 握手/ATID」與 Ch3「多核 ETM ＋ STM」，是各 Source 走出核心後遇到的第一個路由元件。"
+          - "與右側兄弟單元「Replicator」構成多對多拓撲基礎，並說明為何 Ch5「ARMv9 TRBE」能靠繞過 Funnel 徹底擺脫多核匯流瓶頸。"
+        practical_applications:
+          - "理解多叢集（big.LITTLE / DynamIQ）SoC 裡，啟用某顆 Core 的 Trace 必須沿著 Local → Main Funnel 逐一開啟對應 Slave Port。"
+        common_misconceptions:
+          - "以為 Funnel 會幫封包貼上 ATID（實際上 ATID 由各 Source 設定，Funnel 只負責仲裁合流並透傳 ATID）。"
+          - "以為開了 Main Funnel 就會自動打通所有核心（忘記 Cluster 內的 Local Funnel 對應埠也必須開啟）。"
+        learning_objectives:
+          - "能說出為何晶片設計偏好 Local + Main 兩層 Funnel，而非把全晶片所有 Source 直接拉線進單一巨型 Funnel。"
+        depends_on: [cs-atid-and-formatter]
+
+      - slug: cs-replicator
+        title: "Replicator（一進多出分流器）與 ATID Filter"
+        summary: "拆解 ATB Replicator 如何把單一串流複製或依 7-bit ATID 區間過濾分流至多個下游（如片內 TMC 與片外 TPIU），並重點剖析「未遮蔽的閒置輸出埠如何用反壓拖死整條管線」的經典硬體陷阱。"
+        analogy: "水管的 Y 型三通分流閥，每個出口還裝了『條碼濾網（ATID Filter）』：你可以設定條碼 0x10 的貨走左邊進內部倉庫（TMC），條碼 0x20 的貨走右邊送出廠外（TPIU），或兩邊同時複製一份——但沒接水桶的那一側一定要把濾網完全關死！"
+        scope_exclusions:
+          - "不背誦 IDFILTER0 / IDFILTER1 暫存器每一 bit 對應哪 16 個 ATID 的完整映射表"
+          - "不展開下游 TMC 與 TPIU 的內部儲存/輸出細節（留給 Ch5）"
+          - "不展開多進一出仲裁（見兄弟單元 Funnel）"
+        core_mechanisms:
+          - "1 進 2 出分流與複製：接收上游單一 ATB 串流，可同時把同一筆封包複製給兩個 Master Port，或依 ATID 區間拆成兩條獨立路徑（例如 ETM 進 TMC、STM 進 TPIU）。"
+          - "雙埠獨立 ATID Filter 暫存器：每個輸出埠各自擁有一組 ID Filtering 遮罩（以 ID 區間為單位控制放行或丟棄），決定哪些 ATID 能通過該埠。"
+          - "雙下游同步反壓陷阱（最關鍵！）：若某筆封包被允許同時流向兩個輸出埠，Replicator 必須等兩邊都回應 `ATREADY=1` 才算完成交接；一旦某個未使用的下游沒開機或沒收資料（長期拉低 `ATREADY=0`），就會瞬間反壓卡死整條上游管線！"
+          - "標準安全設定：未使用的下游埠必須透過其 ID Filter 設為「全部過濾（Filter All）」，讓 Replicator 直接對該埠靜默丟棄而不等待其 ATREADY。"
+        context_links:
+          - "承接上一個單元「Funnel（先合流）」與 Ch2「ATB 反壓 ＋ 7-bit ATID」，展示 ATID 不只給解碼器看，也是硬體路由的依據。"
+          - "銜接 Ch5「TMC（片內）vs TPIU（片外）」的雙終點切換，以及 Ch6「開啟順序（Link 層必設好 Filter）」。"
+        practical_applications:
+          - "在同一顆晶片上彈性切換「片內 RAM 錄製（TMC）」與「外部探針高速擷取（TPIU）」。"
+          - "遇到「TMC 明明已啟動，卻完全收不到封包且上游溢位」時，立刻檢查 Replicator 另一側未用埠（如 TPIU）是否忘了 Filter All。"
+        common_misconceptions:
+          - "以為 Replicator 只要不用另一個出口放著不管就好，不知道未遮蔽的閒置出口拉低 ATREADY 會卡死整個上游！"
+          - "誤以為 Replicator 是靠位址來分流（ATB 沒有位址線，只能靠 7-bit ATID Filter 分流）。"
+        learning_objectives:
+          - "能解釋 Replicator 的 ATID Filter 如何運作，以及為什麼未使用的輸出埠一定要濾掉所有 ID。"
+        depends_on: [cs-funnel]
+
+      - slug: cs-bridges-domains
+        title: "Async Bridge / Upsizer / Downsizer 與跨區防卡死"
+        summary: "拆解大型多核 SoC 跨越不同時脈域、電源域與匯流排位寬時必備的橋接元件（Async Bridge / Upsizer / Downsizer），看清缺少低功耗隔離握手時，單一核心斷電如何讓整條 ATB 匯流排陷入 Bus Hang。"
+        analogy: "不同國家電力頻率不同、有時某棟大樓還會停電省電。跨棟水管中間一定要裝『減壓隔離閥（Async Bridge）』：一邊時脈快慢不同步靠它轉接，一邊要斷電睡覺前先跟閥門握手把門關牢，才不會把整座城市的水管扯爆或卡死。"
+        scope_exclusions:
+          - "不展開非同步 FIFO Gray Code 指標電路或 Q-Channel 四個訊號（QREQn/QACCEPTn/QDENY/QACTIVE）逐拍時序細節"
+          - "不深入 Linux CPUIdle / CPU Hotplug 軟體回呼與電源管理驅動程式碼（屬 Stage 2）"
+          - "不重複講解單一同步域內的 Funnel/Replicator 路由"
+        core_mechanisms:
+          - "位寬適配（Upsizer / Downsizer）：把較窄的局部匯流排（如單核 32-bit ETM ATB）併寬成 64/128-bit 主幹 ATB 以提升多核匯流頻寬利用率，或在進入較窄 Sink 前降寬對齊。"
+          - "跨時脈域安全傳輸（CDC）：CPU Cluster 與系統主幹常跑在不同且會動態變頻（DVFS）的時脈域；Async Bridge 拆成 Slave 端與 Master 端並內建跨時脈同步緩衝，消除亞穩態（Metastability）與資料毀損。"
+          - "跨電源域斷電隔離（Quiesce & Clamp）：現代 SoC 單一 CPU Cluster 會頻繁斷電省電（Power Gating）；Async Bridge 搭配低功耗握手介面（如 SoC-600 Q-Channel），在該區斷電前先停止新交易、排空殘留資料，再把跨區介面安全鎖定（Clamp）為閒置狀態。"
+          - "未隔離引發 Bus Hang 的因果鏈：若未先隔離就關掉某區電源或時脈，一筆進行中的 ATVALID 或 AFVALID 握手永遠等不到對端回應，導致下游 Funnel 或全系統 Flush 永久卡死（Bus Hang）。"
+        context_links:
+          - "承接 Ch2「ATB 握手/Flush」與同章「Local→Main Funnel（通常正是跨叢集電源／時脈邊界）」。"
+          - "替 Ch6「完整生命周期與 OS Lock」與後續 Stage 2「CPU 休眠省電與 CoreSight 電源管理」建立關鍵物理因果直覺。"
+        practical_applications:
+          - "理解為何手機實機在開啟 CPUIdle 深層休眠時，CoreSight Trace 特別容易發生卡死或斷流，以及硬體隔離橋扮演的防線角色。"
+        common_misconceptions:
+          - "以為 ATB 只是幾根訊號線直接拉過去就好，忽略跨時脈域亞穩態（Metastability）與跨電源域斷電隔離問題。"
+          - "以為只要把不用的核心斷電就好、不需要先跟橋接器握手排空（進行中的握手卡住會連累整個共享主幹）。"
+        learning_objectives:
+          - "能說明如果某顆 Core 進入斷電休眠而沒有 Async Bridge 隔離，對 ATB 握手與 Flush 會造成什麼災難。"
+        depends_on: [cs-atb-flush, cs-funnel]
+
+  # =========================================================================
+  # Chapter 5
+  # =========================================================================
+  - chapter_num: 5
+    slug: ch5-trace-sinks
+    title: "Trace Sinks — 資料存去哪裡"
+    reference_hint: "CoreSight SoC-600 TRM (TMC, CATU) & ARMv9-A ARM (TRBE Overview)"
+    summary: "用 15 分鐘建立 Trace 系統所有「終點儲存方案」的全局權衡地圖：對比片上 SRAM（TMC-ETB/ETF）、系統主記憶體 DRAM（TMC-ETR＋CATU/SMMU）、晶片外高速接腳（TPIU）與現代 ARMv9 每核直寫（TRBE），看懂容量、頻寬干擾、位址轉換與系統共享之間的工程取捨。"
+    analogy: "錄影資料的四種存法：機器內建小記憶卡循環錄影防斷電（片上 ETB/ETF）、請貨車載去共用大倉庫還得配導航員找零碎隔間（ETR＋CATU）、直接拉光纖送到場外轉播車不佔自家資源（TPIU）、或最新設計——每台攝影機自帶直達地下通道借用自家門牌系統寫進大倉庫（ARMv9 TRBE）。"
+    scope_exclusions:
+      - "不背誦 TMC/ETR/CATU/TRBE 完整控制暫存器位元表與頁表描述符格式"
+      - "不展開 Linux 驅動配置 ETR Scatter-Gather / TRBE 緩衝區與 perf aux buffer 實作（屬 Stage 2）"
+      - "不重複講解上游 ATB 協定與 Formatter 16-Byte 內部編碼（見 Ch2）"
+    core_mechanisms:
+      - "片上 SRAM 雙重角色（TMC ETB / ETF）：容量小但零 DDR 依賴，既可當開機早期／抓當機最後幾秒的終點（Circular Buffer），也可串在 ETR 前當抗突發緩衝（Hardware FIFO）。"
+      - "大容量系統 DRAM（TMC-ETR ＋ 位址轉換）：透過 AXI Master 把幾十～幾百 MB 寫入主記憶體，並靠 Scatter-Gather / CATU / SMMU 解決大塊實體連續記憶體難分配的痛點。"
+      - "零干擾晶片外輸出（TPIU）：透過專用高速實體腳位外接探針錄製超長資料，換取零系統 DDR 頻寬干擾，但受限於量產封裝腳位與探針成本。"
+      - "架構範式轉移（ARMv9 ETE→TRBE vs ATB→ETR）：每核專屬 TRBE 物理繞過共用 ATB/Funnel/Formatter 並直用 CPU MMU，大幅突破多核頻寬瓶頸，但僅服務單核 ETE、不取代系統級共用 Trace（如 STM）。"
+    context_links:
+      - "承接 Ch4「Replicator 分流輸出」，回答『封包走完高速公路後到底存去哪裡、怎麼寫進記憶體』。"
+      - "轄下 4 個 L1 子單元分別深挖四種 Sink 方案與其硬體細節，本單元負責建立跨方案的選型權衡矩陣。"
+      - "為 Ch6「開關黃金順序（為何 Sink 必須第一個開、最後一個關）」與通關題 Q4（TRBE vs ETR）提供核心支撐。"
+    practical_applications:
+      - "依場景（晶片 First Silicon 無 DDR、手機量產抓當機、伺服器多核高吞吐剖析、開發板超長零干擾錄製）秒速選出最合適的 Sink 組合。"
+    common_misconceptions:
+      - "以為有了 ARMv9 TRBE 就完全淘汰傳統 ATB→ETF/ETR（STM 等非 CPU 源與全系統共享緩衝仍依賴傳統鏈路）。"
+      - "混淆片上 SRAM（ETF）與系統主記憶體 DRAM（ETR）的容量、延遲與開機可用時機。"
+    learning_objectives:
+      - "能從容量、頻寬瓶頸、系統干擾、位址轉換與支援來源五個維度，比較 ETF、ETR、TPIU 與 TRBE 的工程取捨。"
+    concepts:
+      - slug: cs-tmc-etb-etf
+        title: "TMC（ETB / ETF）：片上 SRAM 的 Circular Buffer 與 HW FIFO"
+        summary: "拆解統一 IP「Trace Memory Controller（TMC）」在片上專用 SRAM 上的兩種關鍵組態與運作模式：當終點循環覆寫抓住當機黃金現場（Circular Buffer），或串在 ETR 前方平緩瞬間洪峰（Hardware FIFO）。"
+        analogy: "Circular Buffer 模式就是『行車記錄器』：記憶卡空間有限，滿了就覆寫最舊畫面，車禍發生（當機）立刻停錄，留住事故前最後黃金幾秒；Hardware FIFO 模式則是大水壩前的『調節蓄水池』，幫後面的 ETR 吸收瞬間資料洪峰。"
+        scope_exclusions:
+          - "不深入 Software FIFO (SWF1/SWF2) 等冷門讀出模式的暫存器操作流程"
+          - "不展開 TMC-ETR 的 AXI Master 與 CATU/SMMU 位址轉換（留給同章兄弟單元 ETR）"
+          - "不展開片上 SRAM 實體佈局與讀取 RRD 暫存器的軟體程式碼"
+        core_mechanisms:
+          - "統一架構 TMC 的兩種片上合成形態：合成為 ETB（Embedded Trace Buffer）時只有 ATB 輸入端、純作片上終點；合成為 ETF（Embedded Trace FIFO）時兼具 ATB 輸入與輸出端，可切換角色。"
+          - "Circular Buffer（CB）終點模式：片上專用 SRAM 寫滿即循環覆寫最舊資料，不依賴外部 DDR 與系統主匯流排，在開機極早期（DDR 尚未初始化）或系統隨機死當（搭配 CTI 停錄）時極度可靠。"
+          - "Hardware FIFO（HWF）中繼緩衝模式：ETF 串接在 Funnel 與 ETR 之間，把瞬間多核爆衝（Burst）的 Trace 流量暫存進高速 SRAM，再平滑送給受限於 AXI 爭搶的 ETR，大幅降低反壓導致上游溢位的機率。"
+          - "模式互斥性：同一顆 ETF 在同一時間只能扮演「終點（CB）」或「中繼蓄水池（HWF）」其中一種角色，資料流向與啟停設定截然不同。"
+        context_links:
+          - "承接 Ch2「ATB 反壓」與 Ch4「Funnel/Replicator」，展現片上高速 SRAM 如何吸收反壓或直接充當可靠終點。"
+          - "銜接兄弟單元「TMC-ETR（常見組合為 ETF[HWF] → ETR）」與 Ch6「CTI 當機瞬間自動凍結 CB 模式」。"
+        practical_applications:
+          - "First Silicon 尚未打通 DDR 前，單靠片上 ETF 即可驗證 ETM 錄影功能。"
+          - "系統發生 Watchdog Reset 時，保留當機前最後數十 KB 的高價值指令軌跡。"
+        common_misconceptions:
+          - "混淆 ETF 的 Circular Buffer（終點模式）與 Hardware FIFO（串接中繼模式），以為資料會同時自動流往 ETR。"
+          - "低估片上 SRAM（通常僅數十 KB）的價值，誤以為容量小就沒用（配合壓縮與循環覆寫足以保存當機前關鍵數千條指令）。"
+        learning_objectives:
+          - "能清楚對比 ETF 的 Circular Buffer 與 Hardware FIFO 模式各自的資料流向、背壓角色與適用場景。"
+        depends_on: [cs-replicator]
+
+      - slug: cs-tmc-etr-catu
+        title: "TMC-ETR 與記憶體位址轉換（Flat / Scatter-Gather / CATU / SMMU）"
+        summary: "拆解 TMC-ETR 如何作為 AMBA AXI Master 將數十至數百 MB Trace 寫入系統 DRAM，並比較連續實體記憶體（Flat）與分散頁表映射（Scatter-Gather / CATU / SMMU）的硬體架構與系統代價。"
+        analogy: "要存幾百 MB 的錄影檔，片上 SRAM 裝不下，必須請貨車司機（ETR AXI Master）運進大倉庫（DRAM）。如果倉庫裡找不到一整塊相連的空地（Flat），就靠專屬翻譯導航員（CATU / SMMU）把散落各地的小隔間（4KB 頁）拼成一條看起來連續的儲位！"
+        scope_exclusions:
+          - "不深入 CATU 頁表結構（INADDR/OUTADDR）或 ARM SMMU 多階轉譯表暫存器欄位"
+          - "不展開 Linux DMA API / CMA / `tmc-etr.c` 記憶體配置程式碼（屬 Stage 2）"
+          - "不重複講解 per-CPU TRBE（留給同章最後一個兄弟單元）"
+        core_mechanisms:
+          - "AXI Master 大容量寫入：ETR 把格式化後的 ATB 串流轉成 AMBA AXI Burst Write 交易直接寫入系統主記憶體（DRAM），突破片上 SRAM 僅數十 KB 的天花板，可錄製數十至數百 MB。"
+          - "Flat 模式（連續實體位址）的實務困境：最單純，只要設定單一起始實體位址與大小；但系統長時間運行記憶體碎片化後，極難切出一大塊實體連續的 DRAM。"
+          - "分散頁表解法（Scatter-Gather / CATU / SMMU）：早期 ETR 內建簡易 Scatter-Gather 查表；現代 SoC-600 則在 ETR AXI 輸出端串接專屬翻譯器 CATU（CoreSight Address Translation Unit）或借道系統 SMMU，把不連續的 4KB 實體頁映射成連續位址空間。"
+          - "系統級代價（與主系統共搶資源）：ETR 寫 DRAM 會消耗系統 AXI/DDR 頻寬（對效能敏感負載有輕微干擾），且須妥善處理快取一致性（Cache Coherency）與安全記憶體邊界（Secure/Non-Secure）。"
+        context_links:
+          - "承接前置「虛擬記憶體與頁表概念」與兄弟單元「ETF（常以 ETF[HWF]→ETR 串接吸收 AXI 延遲）」。"
+          - "作為兄弟單元「TPIU（零 DDR 干擾）」與「ARMv9 TRBE（直接借用 CPU 自身 MMU 免外掛 CATU）」的核心對照組。"
+        practical_applications:
+          - "手機或伺服器長時間效能剖析與大型緩衝區錄影，突破片上 SRAM 容量天花板。"
+        common_misconceptions:
+          - "以為 ETR 直接吃 CPU 的虛擬位址就能寫 DRAM（ETR 本身是獨立 AXI Master，沒有 CATU/SMMU 或 Scatter-Gather 時只能認連續實體位址）。"
+          - "以為寫進 DRAM 完全不影響原本系統效能（高吞吐多核 Trace 會跟 CPU/GPU 競爭記憶體匯流排頻寬）。"
+        learning_objectives:
+          - "能比較 ETR Flat 與 Scatter-Gather / CATU 的硬體差異，並說明為何需要位址轉換元件以及 AXI 寫入的系統取捨。"
+        depends_on: [cs-tmc-etb-etf]
+
+      - slug: cs-tpiu
+        title: "TPIU：晶片外部接腳追蹤與實機 DRAM 儲存的取捨"
+        summary: "拆解 TPIU（Trace Port Interface Unit）如何把 ATB 串流轉成晶片外部高速實體接腳訊號送往硬體探針（如 Lauterbach PowerTrace），並對比開發板 Bring-up 與量產手機實機在片外輸出 vs 片內 DRAM 儲存上的取捨。"
+        analogy: "TPIU 像直接拉一條光纖把攝影機畫面即時傳到外面的大型轉播車（外部探針），完全不佔用系統自己的 RAM 空間與記憶體頻寬；但代價是手機外殼不可能留十幾根高速除錯接腳給你插。"
+        scope_exclusions:
+          - "不深入高速 Trace Port 腳位訊號完整性（SI）、PCB 等長走線與 DDR 時脈眼圖校正"
+          - "不深入 SWO（Serial Wire Output，Cortex-M 常見低速單線追蹤）細節"
+          - "不重複講解片內 TMC-ETR / TRBE 細節（見相鄰兄弟單元）"
+        core_mechanisms:
+          - "片外實體腳位轉換：TPIU 接收 ATB 串流（經 Formatter 封裝）並依專用 Trace Clock（TRACECLK）以 1/2/4/8/16-bit 寬度從晶片專屬實體腳位（TRACEDATA）高速送出給外部擷取探針。"
+          - "核心優勢（零系統記憶體干擾＋超大容量）：資料完全不進系統 AXI/DRAM，對被測系統記憶體時序零干擾，且外部探針可提供 GB 等級即時串流錄製，極適合晶片早期 Bring-up 與長時抓蟲。"
+          - "量產現實限制：需要專用高速封裝腳位（Pin Cost）、PCB 佈線空間與昂貴硬體探針；封裝高度受限的量產消費性手機／車用終端幾乎無法拉出 TPIU 腳位，實機追蹤改以片內 ETR/TRBE 為主。"
+          - "拓撲共處模式：常與片內 TMC 掛在同一個 Replicator 兩側——開發板插探針走 TPIU，量產機改由 ID Filter 遮蔽 TPIU 轉走 TMC。"
+        context_links:
+          - "承接 Ch4「Replicator 雙出口與閒置埠遮蔽（未插探針時必須遮蔽 TPIU 避免反壓）」。"
+          - "與兄弟單元「TMC-ETR」形成「零系統干擾＋高硬體成本」vs「共用系統 DDR＋零外接腳位」的經典取捨對照。"
+        practical_applications:
+          - "在開發板／評估板階段即時擷取超長時間且完全不干擾 DDR 時序的系統追蹤。"
+        common_misconceptions:
+          - "以為手機量產實機抓 Trace 是靠 TPIU（實務受限於封裝腳位，主要走 ETR 或 TRBE）。"
+          - "以為插了 TPIU 就完全不會反壓（若實體腳位寬度 × 時脈頻寬低於多核總輸出，TPIU 內部 FIFO 仍會滿載並反壓上游）。"
+        learning_objectives:
+          - "能從頻寬干擾、儲存容量、硬體腳位與成本三個維度對比 TPIU 與片內 RAM 儲存（ETR/TRBE）。"
+        depends_on: [cs-replicator]
+
+      - slug: cs-armv9-trbe
+        title: "ARMv9 TRBE（Trace Buffer Extension）vs ATB → ETR 權衡"
+        summary: "拆解現代 ARMv9 核心的革命性自託管追蹤架構：每顆 CPU 自帶專屬 TRBE，直接承接同核 ETE 並借用該 CPU 自己的 MMU 寫進系統記憶體，徹底對比 `ETE → TRBE` 與傳統 `ETE → ATB → ETR` 的全部硬體本質差異。"
+        analogy: "傳統 ATB→Funnel→ETR 是 8 顆核擠同一條單線高架橋去大倉庫，高負載必塞車；ARMv9 TRBE 則是每顆核家門口直接挖一條專屬地下通道直通大倉庫，還自帶門禁翻譯機（CPU MMU），互不搶道！"
+        scope_exclusions:
+          - "不背誦 TRBE 系統暫存器（TRBLIMITR_EL1 / TRBPTR_EL1 / TRBSR_EL1 等）逐位元欄位與中斷處理驅動碼"
+          - "不展開 ARMv9 虛擬化（EL2）下 TRBE 緩衝區切換細節（可日後另開子單元深學）"
+          - "不重複講解傳統 ETR Scatter-Gather / CATU 內部細節（見兄弟單元）"
+        core_mechanisms:
+          - "物理路徑本質差異：`ETE → TRBE → CPU MMU → 系統記憶體` 完全繞過共用 ATB 匯流排、Local/Main Funnel、Replicator、Async Bridge 與系統級 ETR，多核各自獨立平行寫入，徹底消滅共用管線擁塞與反壓。"
+          - "單核專屬免 Formatter：每顆 TRBE 只收所屬單一核心的 ETE 原始串流，不存在多核混流問題，無須貼 7-bit ATID 也無須 16-Byte Formatter 封裝與拆解。"
+          - "位址轉換革新（直用 CPU 自身 MMU）：TRBE 直接透過所屬 PE 自己的 MMU 頁表寫入虛擬連續（實體可分散）的緩衝區，無須外掛 CATU 就能輕鬆配置大緩衝區，並直接受當前異常層級／MMU 頁表保護。"
+          - "系統級權衡（為何無法完全取代傳統 ATB→ETF/ETR）：TRBE 是 per-PE 專屬接在 ETE 後方，無法承接非 CPU 的系統級來源（如 STM）；且若發生整個核心掛死、MMU 異常或需外部單一共享片上 SRAM 撈現場，傳統 ATB→ETF/ETR 仍有不可取代之處。"
+        context_links:
+          - "承接 Ch2「Formatter 16-Byte 存在的前提（多核混流）」、Ch3「ARMv9 ETE」與同章「TMC-ETR＋CATU」，用對比把整張資料流版圖徹底收斂。"
+          - "直接對應通關總檢核第 4 題（ETE→TRBE vs ETE→ATB→ETR 硬件本質差異）。"
+        practical_applications:
+          - "現代 ARMv9 手機與伺服器多核高吞吐 CPU 指令追蹤、效能剖析與無塞車錄製。"
+        common_misconceptions:
+          - "以為 TRBE 還是走 ATB 匯流排只是速度比較快（它物理上完全繞過 ATB 與 Funnel）。"
+          - "以為有了 TRBE 就可以把 STM 也直接灌進 TRBE（TRBE 是 per-PE 專屬接在 ETE 後方，不承接系統級 ATB 來源）。"
+          - "以為 TRBE 寫進記憶體仍需要經過 16-Byte Trace Formatter 解包（單核直寫不需 Formatter 混流）。"
+        learning_objectives:
+          - "能精準比較 ETE→TRBE 與 ETE→ATB→ETR 在硬體路徑、位址轉換、頻寬競爭、Formatter 需求與適用場景上的所有本質差別。"
+        depends_on: [cs-etm-ete-compression, cs-tmc-etr-catu]
+
+  # =========================================================================
+  # Chapter 6
+  # =========================================================================
+  - chapter_num: 6
+    slug: ch6-lifecycle-trigger-security
+    title: "完整運作生命周期、連動與權限邊界"
+    reference_hint: "coresight.rst & CoreSight Arch Spec v3.0 (Lifecycle, ECT/CTI, Authentication)"
+    summary: "用 15 分鐘把前五章的靜態硬體積木全部串成『會動的完整系統』：先過硬體門禁與 OS Lock 拿到操作權，再按黃金順序由後往前啟用、由前往後排空停錄，並善用 CTI/CTM 硬體神經網在微秒級事故瞬間自動凍結現場。"
+    analogy: "一場精密的消防演練：先刷過高階門禁卡並解除安全休眠鎖（四把認證鎖＋OS Lock），再照『先開蓄水桶→開沿途閥門→開水龍頭』的順序供水（黃金順序），同時把火警感測器直接硬線連到水桶緊急止閥（CTI/CTM），出事瞬間免等人按開關自動鎖住關鍵證據。"
+    scope_exclusions:
+      - "不展開 Arm TrustZone / TF-A 韌體端如何寫入 MDCR_EL3 控制權限的程式碼（屬 Stage 2 韌體／驅動範疇）"
+      - "不背誦 CTI 全部 32 個暫存器位址與複雜多核交叉觸發拓撲表"
+      - "不重複講解單一元件（ETM/Funnel/TMC）的內部運作機制（見 Ch2～Ch5）"
+    core_mechanisms:
+      - "權限門禁優先於一切：四把硬體認證鎖（DBGEN/NIDEN/SPIDEN/SPNIDEN）與 OS Lock 構成最底層開關；門禁沒開，後續所有設定皆被靜默忽略或產出全零。"
+      - "啟停黃金順序的物理因果：開啟由後往前（Sink → Link → Source）避免初期反壓溢位；關閉由前往後（停 Source → ATB Flush 等 AFREADY → 關 Link/Sink）杜絕尾段截斷。"
+      - "純硬體事件神經網（CTI / CTM）：以 Trigger Input → 共享 Channel → Trigger Output 實現奈秒級跨元件連動（如當機即自動停錄與多核同步定格），在 CPU 死鎖時依然有效。"
+      - "端到端 Stage 1 閉環驗收：將三條通道（Trace / Control / Trigger）整合進一次完整的『解鎖→配置→啟用→事故觸發→排空→停機讀取』生命周期。"
+    context_links:
+      - "本單元是整個 Stage 1 的總收束，串聯 Ch1（三通道與 LAR）、Ch2（握手與 Flush）、Ch3–Ch5（Source/Link/Sink 完整管線）。"
+      - "轄下 3 個 L1 子單元分別深挖「開關黃金順序」、「CTI/CTM 交叉觸發矩陣」與「四把安全認證鎖＋OS Lock」。"
+      - "學完本章即具備直接挑戰全部 4 題閉卷總檢核（Q1–Q4）並銜接 Stage 2（Linux CoreSight 驅動與實機除錯）的完整硬體心智模型。"
+    practical_applications:
+      - "閱讀任何 JTAG 腳本、OpenOCD/Lauterbach 設定檔或 Linux CoreSight 驅動原始碼時，能立刻看懂每一行啟停、Flush 與解鎖動作背後的硬體理由。"
+    common_misconceptions:
+      - "把 LAR、OS Lock 與四把硬體認證鎖混為一談，排查寫入無效時找不到真正的阻擋層。"
+      - "以為軟體發中斷就能即時停掉其他核心與 Trace 錄製（系統死鎖時只有純硬體 CTI/CTM 能保住現場）。"
+    learning_objectives:
+      - "能從頭到尾口述一次完整的 CoreSight 錄製生命周期（含權限確認、開啟順序、異常自動觸發停錄與 Flush 關閉順序）。"
+    concepts:
+      - slug: cs-golden-sequence
+        title: "開關黃金順序（開啟由後往前、關閉由前往後＋Flush）"
+        summary: "將前五章的物理訊號串成完整硬體啟停鐵律：為什麼開啟一定要 Sink → Link → Source 由後往前，關閉一定要 停 Source → 發起並等待 ATB Flush → 關 Link → 關 Sink 由前往後，以及任意反序會造成的具體硬體災情。"
+        analogy: "開水塔供水時，一定先確認蓄水桶開蓋、沿途閘門全開（Sink → Link），最後才開水龍頭（Source）；關水時則反過來：先關水龍頭（停 Source），把水管裡的水沖乾（Flush），最後才蓋水桶關閘門（關 Link → Sink）。"
+        scope_exclusions:
+          - "不深入個別元件內部暫存器初始化細項（見 Ch3～Ch5）"
+          - "不展開 Linux `coresight_enable()` / `coresight_disable()` 驅動程式碼實作（屬 Stage 2）"
+          - "不展開權限門禁細節（留給兄弟單元「四把安全鎖與 OS Lock」）"
+        core_mechanisms:
+          - "開啟黃金順序（由後往前）：① 先啟動並就緒終點 Sink（如 ETR/ETF，準備好拉高 ATREADY）→ ② 打開沿途 Link（設定 Replicator ID Filter 遮蔽未用埠、開啟 Main→Local Funnel 對應埠）→ ③ 最後才啟動 Source（ETM/ETE/STM）開始送封包。"
+          - "反序開啟的物理災情：先開 ETM 而 Link/Sink 尚未開啟時，ATREADY=0 或路徑不通，初期封包瞬間反壓塞爆 ETM 內部小 FIFO，立刻發生 Overflow 與關鍵開頭資料遺失。"
+          - "關閉黃金順序（由前往後＋強制排空）：① 先停止 Source 不再注入新封包 → ② 由 Sink 發起 ATB Flush（`AFVALID=1`）並嚴格等待 `AFREADY=1`（確認整條管線與 Formatter 緩衝全數沖進 Sink）→ ③ 才關閉 Link 與 Sink 並讀取緩衝區。"
+          - "反序或漏 Flush 關閉的物理災情：未 Flush 就關 Sink 會蒸發管線裡最珍貴的當機前尾段資料、切斷最後一個 16-Byte Frame 導致無法解碼，甚至讓上游殘留握手卡住。"
+        context_links:
+          - "直接綜合 Ch2「ATVALID/ATREADY 反壓 ＋ AFVALID/AFREADY Flush」、Ch4「Funnel/Replicator」與 Ch5「TMC Sink」。"
+          - "直接對應閉卷總檢核 Q1（反序開啟）與 Q3（不 Flush 直接關停），並與右側兄弟單元「CTI（硬體自動執行停錄與 Flush）」呼應。"
+        practical_applications:
+          - "配合互動實驗台故意反序操作，親眼驗證反壓溢位與尾段截斷的即時硬體狀態變化。"
+          - "看懂所有硬體除錯腳本與驅動啟停順序背後的物理因果，快速定位截斷或反壓問題。"
+        common_misconceptions:
+          - "以為開關順序可以隨意調換，只要最後全部都打開或全部都關掉就好。"
+          - "忘記在關閉 Sink 前等待 Flush 完成，導致最珍貴的尾段追蹤資料蒸發在管線裡。"
+          - "在關閉鏈路時先把 Funnel 關掉再叫 Sink Flush（切斷了 AFVALID 向上游傳遞的路徑）。"
+        learning_objectives:
+          - "能針對『先開 ETM 再開 ETR』與『不 Flush 直接關 ETR』兩種違規操作，逐節點推演硬體訊號與資料的具體災情。"
+        depends_on: [cs-atb-flush, cs-funnel, cs-tmc-etr-catu]
+
+      - slug: cs-cti-ctm
+        title: "CTI / CTM 跨元件觸發矩陣（Trigger Input → Channel → Trigger Output）"
+        summary: "拆解獨立於資料匯流排與 CPU 指令的奈秒級硬體事件神經網（Embedded Cross Trigger: CTI + CTM），理解如何透過三步交叉開關映射，在系統死鎖或 Watchpoint 命中瞬間同步暫停多核並凍結 Trace 現場。"
+        analogy: "全廠區的群組對講機系統：每台機器配一台對講機（CTI），全連到中央中繼台（CTM）。把『Core 0 當機警報（Trigger Input）』綁到第 2 頻道（Channel 2），再把 TMC 的『立刻 Flush 並停錄（Trigger Output）』調到收聽第 2 頻道——事故發生瞬間硬體自動保住現場！"
+        scope_exclusions:
+          - "不背誦特定 SoC 的 CTI Trigger Input/Output 腳位編號對照表（依各家晶片整合定義而異）"
+          - "不展開 CTI Handshake 解除（CTIINTACK）與 Pulse 觸發的細部暫存器程式寫法"
+          - "不重複講解 Trace Path 資料傳輸細節（見 Ch2～Ch5）"
+        core_mechanisms:
+          - "元件架構（CTI ＋ CTM）：每顆關鍵硬體元件（CPU Core、ETM、TMC、PMU 等）旁配置一顆本地 CTI（Cross Trigger Interface），各 CTI 再匯連至中央廣播矩陣 CTM（Cross Trigger Matrix）。"
+          - "映射三步曲：來源硬體事件脈衝（`Trigger Input`，如 Core 0 Debug Halt / Watchpoint）→ 透過本地 CTI 映射到共享廣播通道（`Channel`）→ 經 CTM 廣播至其他 CTI，再映射到目標動作（`Trigger Output`，如暫停 Core 1、命令 TMC 執行 Flush & Stop）。"
+          - "通道數量規格校正：實務上常見實作為 4 條通道（Ch0–Ch3，例如 SoC-400 常見配置），但 CoreSight 架構規範最多支援到 **32 條**共享通道，視晶片規模合成。"
+          - "死鎖存活優勢：全程以純硬體邏輯傳遞事件，不依賴 CPU 執行任何中斷服務程式（ISR）或匯流排存取，就算主系統完全卡死仍能在奈秒～微秒級保住案發現場。"
+        context_links:
+          - "承接 Ch1「Trigger Path（第三張獨立網路）」與兄弟單元「開關黃金順序（CTI 可在事故瞬間自動觸發 TMC Flush 並停錄）」。"
+          - "與 Ch5「TMC Circular Buffer 行車記錄器模式」搭配，構成實務上抓隨機死當最經典的硬體組合。"
+        practical_applications:
+          - "多核同步停機（一核中斷點觸發、全核奈秒內同時定格不破壞現場）。"
+          - "當機／看門狗觸發訊號自動命令 TMC 停止循環覆寫，完美保留案發前最後軌跡。"
+        common_misconceptions:
+          - "誤以為 CTI 只能支援 4 條 Channel（4 條是常見實作值，架構規格允許最多 32 條）。"
+          - "以為 CTI 是靠軟體發中斷輪流通知各核心（事實上是純硬體交叉開關廣播）。"
+          - "混淆 CTI（接在各元件旁的轉接介面）與 CTM（負責把通道事件跨 CTI 廣播的中央矩陣）。"
+        learning_objectives:
+          - "能設計一組完整的 CTI/CTM 映射表，實現『Core 0 發生硬體錯誤 → 同時暫停 Core 1 並命令 TMC 停止錄製』。"
+        depends_on: [cs-three-paths, cs-golden-sequence]
+
+      - slug: cs-auth-oslock
+        title: "安全認證四把鎖（DBGEN/NIDEN/SPIDEN/SPNIDEN）與 OS Lock"
+        summary: "拆解晶片防禦未授權窺探的硬體權限門禁訊號（2×2 安全認證矩陣）與作業系統休眠保護鎖（OS Lock / OSLAR），並把 LAR、OS Lock 與四把硬體認證鎖排成一張清晰的分層權限檢查表。"
+        analogy: "四把硬體門禁卡分兩維度：『能不能暫停解剖（Invasive Debug）』vs『能不能只看不碰地錄影（Non-Invasive Trace）』，再乘上『一般世界（Non-Secure）』vs『機密保險庫（Secure）』，共 2×2 四張卡；再加上一層『機房維修中暫鎖（OS Lock）』，沒刷過前兩層，按按鈕完全沒反應！"
+        scope_exclusions:
+          - "不深入 Armv9 Realm Management Extension (RME) 額外新增的 Realm/Root 認證訊號細節（可日後拆子單元深學）"
+          - "不展開 eFuse 燒錄安全啟動流程與 TF-A EL3 韌體原始碼（屬 Stage 2）"
+          - "不重複講解 LAR 0xC5ACCE55 與 Armv8.4 廢棄細節（見 Ch1 LAR 單元）"
+        core_mechanisms:
+          - "2×2 硬體安全認證矩陣：`DBGEN`（Non-Secure 侵入式除錯）、`NIDEN`（Non-Secure 非侵入式追蹤）、`SPIDEN`（Secure 侵入式除錯）、`SPNIDEN`（Secure 非侵入式追蹤）。其中侵入式權限通常隱含允許對應安全態的非侵入式權限，Secure 權限則需搭配對應 Non-Secure 權限階層一併滿足。"
+          - "OS Lock（`OSLAR_EL1` / `OSLSR_EL1`）定位：CPU 上電重置或從深層休眠喚醒時預設上鎖，防止外部除錯器在 OS 尚未恢復除錯暫存器前搶先介入；啟用 Self-Hosted 除錯／追蹤或恢復狀態時必須先解除 OS Lock。"
+          - "權限三層分界（LAR vs OS Lock vs 四把認證鎖）：認證訊號是最高層硬體安全門禁（常受 eFuse/安全韌體控制）；OS Lock 保護核心電源切換前後的除錯狀態；LAR（外部 IP）僅防軟體野指針誤寫。"
+          - "門禁關閉時的硬體靜默行為：當對應認證訊號關閉或觸及未授權 Secure 邊界時，硬體會靜默忽略暫存器寫入、回傳全零／安全預設值，或直接抑制 Trace 封包輸出，防止旁路竊取機密金鑰指令流。"
+        context_links:
+          - "承接 Ch1「LAR 軟體鎖（釐清三種鎖的不同責任與 Armv8.4 演進）」與兄弟單元「開關黃金順序（解鎖與認證檢查必須在啟用一切之前）」。"
+          - "也是整個 Stage 1 的最後一塊拼圖，直接銜接 Stage 2 的韌體安全 Bring-up 與實機除錯權限排查。"
+        practical_applications:
+          - "解釋為何量產手機預設關閉外部除錯權限（eFuse 控制認證接腳），以及為何 Bring-up 時常遇到設定寫不進去卻沒報錯的現象。"
+        common_misconceptions:
+          - "把 LAR（Software Lock）與 OSLAR（OS Lock）混為一談。"
+          - "以為只要解開 LAR，就算 NIDEN=0 也能把 Trace 錄出來（認證訊號是更底層的硬體權限閘門）。"
+          - "以為只要開了 DBGEN 就一定能同時看懂 Secure World（TrustZone）內的程式碼執行流（Secure 追蹤仍需 SPNIDEN/SPIDEN 授權）。"
+        learning_objectives:
+          - "能默寫 DBGEN / NIDEN / SPIDEN / SPNIDEN 四個訊號各自的權限邊界，並區分四把認證鎖、OS Lock 與 LAR 三層門禁的行為差異。"
+        depends_on: [cs-lar-software-lock, cs-golden-sequence]
+
+widgets:
+  - slug: coresight-atb-handshake-flush
+    concept_slug: cs-atb-handshake
+    title: "ATB 握手反壓（ATVALID/ATREADY）與 Flush（AFVALID/AFREADY）步進實驗台"
+    description: "逐 Cycle 觀察下游拉低 ATREADY 如何引發反壓與上游 FIFO 溢位，以及停止時有無 ATB Flush 對管線殘留資料的影響。"
+    file: "widgets/coresight/atb_backpressure_flush.html"
+  - slug: coresight-formatter-16byte
+    concept_slug: cs-atid-and-formatter
+    title: "CoreSight 16-Byte Trace Formatter 封裝與拆解互動工坊"
+    description: "自由點選 Core 0 (ATID=0x10) 與 Core 1 (ATID=0x11) 送出位元組，即時看見 16-Byte Frame 偶數 Byte ID 標記與第 16 Byte 輔助位元還原機制。"
+    file: "widgets/coresight/formatter_16byte_frame.html"
+  - slug: coresight-trbe-vs-etr
+    concept_slug: cs-armv9-trbe
+    title: "ARMv9 ETE→TRBE vs ETE→ATB→ETR 頻寬賽道與 TMC 模式切換台"
+    description: "多核高負載壓測對比 per-CPU TRBE 直寫與共用 Funnel→ETR 的擁塞差異，並可切換 ETB Circular 行車記錄器覆寫模式。"
+    file: "widgets/coresight/trbe_vs_etr_race.html"
+  - slug: coresight-lifecycle-cti-locks
+    concept_slug: cs-golden-sequence
+    title: "開關黃金順序沙盒 ＋ CTI 交叉觸發矩陣 ＋ 四把安全鎖實驗台"
+    description: "隨意順序開關 Source/Link/Sink 親眼見證違規反壓或尾段截斷；親手接線 CTI 通道並測試 DBGEN/NIDEN/OSLAR/LAR 門禁。"
+    file: "widgets/coresight/power_sequence_cti_locks.html"

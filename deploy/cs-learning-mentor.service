@@ -1,0 +1,18 @@
+[Unit]
+Description=CS Learning Mentor OS (Universal 14-Principle CS Mentor over Sandboxed agy acp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/shaofu/.gemini/antigravity/scratch/cs-learning-mentor
+Environment=HOME=/home/shaofu
+Environment=PATH=/home/shaofu/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/home/shaofu/.gemini/antigravity/scratch/cs-learning-mentor/.venv/bin/cs-learning-mentor --tailscale --port 8780
+Restart=always
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

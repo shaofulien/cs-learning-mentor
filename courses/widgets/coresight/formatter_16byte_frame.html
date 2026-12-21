@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>CoreSight 16-Byte Trace Formatter Lab</title>
+<style>
+  :root {
+    --bg:#191919; --panel:#202020; --card:#262626; --border:rgba(255,255,255,0.09);
+    --text:#e6e6e5; --muted:#9b9b9b; --cyan:#529cca; --amber:#ffa344;
+    --coral:#ff7369; --emerald:#4dab9a; --purple:#9a6dd7;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  [data-theme="light"] {
+    --bg:#f8f6f1; --panel:#ffffff; --card:#f1eee6; --border:#d6cfc2;
+    --text:#1e293b; --muted:#5b6778; --cyan:#0284c7; --amber:#b45309;
+    --coral:#e11d48; --emerald:#059669; --purple:#7c3aed;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:14px; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; font-size:13px; }
+  .head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; }
+  .title { font-family:var(--mono); font-weight:700; color:var(--cyan); font-size:14px; }
+  .btns { display:flex; flex-wrap:wrap; gap:6px; }
+  button { background:var(--card); color:var(--text); border:1px solid var(--border); padding:6px 10px; border-radius:7px; cursor:pointer; font-size:12px; font-weight:600; }
+  button.c0 { border-color:var(--cyan); color:var(--cyan); background:rgba(34,211,238,.12); }
+  button.c1 { border-color:var(--amber); color:var(--amber); background:rgba(245,158,11,.12); }
+  button.c2 { border-color:var(--purple); color:var(--purple); background:rgba(167,139,250,.12); }
+  button.err { border-color:var(--coral); color:var(--coral); background:rgba(251,113,133,.12); }
+  .grid16 { display:grid; grid-template-columns:repeat(8, minmax(0,1fr)); gap:6px; margin:10px 0 12px; }
+  @media (max-width:600px){ .grid16{ grid-template-columns:repeat(4, minmax(0,1fr)); } }
+  .cell {
+    background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:7px 5px;
+    text-align:center; font-family:var(--mono);
+  }
+  .cell.id-byte { border-color:var(--emerald); background:rgba(52,211,153,.13); }
+  .cell.data-c0 { border-color:var(--cyan); background:rgba(34,211,238,.12); }
+  .cell.data-c1 { border-color:var(--amber); background:rgba(245,158,11,.12); }
+  .cell.data-c2 { border-color:var(--purple); background:rgba(167,139,250,.12); }
+  .cell.aux { border-color:var(--coral); background:rgba(251,113,133,.14); }
+  .cell .idx { font-size:10px; color:var(--muted); }
+  .cell .hex { font-size:13px; font-weight:700; margin:2px 0; }
+  .cell .tag { font-size:10px; }
+  .cols { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  @media (max-width:600px){ .cols{ grid-template-columns:1fr; } }
+  .box { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:10px; }
+  .box h4 { margin:0 0 6px; font-size:12px; font-family:var(--mono); color:var(--muted); }
+  .stream { font-family:var(--mono); font-size:12px; line-height:1.7; }
+  .chip { display:inline-block; padding:1px 6px; border-radius:5px; margin:2px; font-size:11px; border:1px solid var(--border); }
+  .note { margin-top:10px; padding:8px 10px; border-radius:8px; background:var(--card); border-left:3px solid var(--cyan); font-size:12px; line-height:1.5; }
+</style>
+</head>
+<body>
+  <div class="head">
+    <div class="title">16-BYTE CORESIGHT FORMATTER FRAME · 封裝與拆解工坊</div>
+    <div class="btns">
+      <button class="c0" id="add0">+ Core 0 (ATID 0x10) 送資料</button>
+      <button class="c1" id="add1">+ Core 1 (ATID 0x11) 送資料</button>
+      <button class="c2" id="add2">+ STM (ATID 0x20) 送事件</button>
+      <button class="err" id="btnCollide">⚠ 模擬 ATID 衝突</button>
+      <button id="btnClear">↺ 清空 Frame</button>
+    </div>
+  </div>
+
+  <div class="grid16" id="frameGrid"></div>
+
+  <div class="cols">
+    <div class="box">
+      <h4>原始輸入串流（進入 Funnel 前）</h4>
+      <div class="stream" id="inStream"></div>
+    </div>
+    <div class="box">
+      <h4>解碼器讀取 16-Byte Frame 後還原結果（Demux）</h4>
+      <div class="stream" id="outStream"></div>
+    </div>
+  </div>
+
+  <div class="note" id="explainBox">
+    點擊上方按鈕輪流送出不同核心的位元組，觀察偶數格（Byte 0, 2, …, 14）的 <code>bit[0]=1</code> 如何標記「切換 ATID」、以及第 16 格（Byte 15 Aux）如何補回原本資料被借走的最低位元！
+  </div>
+
+<script>
+(function(){
+  window.addEventListener('message', (e) => {
+    if (e.data && e.data.type === 'cs-theme') {
+      document.documentElement.dataset.theme = e.data.theme === 'light' ? 'light' : 'dark';
+    }
+  });
+  const samples = {
+    0x10: [0xA5, 0x3C, 0x71, 0x9E, 0x43, 0xC8],
+    0x11: [0x55, 0xF1, 0x2A, 0x89, 0x6D, 0x14],
+    0x20: [0xEE, 0x07, 0xB2, 0x49]
+  };
+  const ptr = { 0x10:0, 0x11:0, 0x20:0 };
+  let inputs = []; // {srcName, atid, val}
+  let collisionMode = false;
+
+  const hex = n => '0x' + (n & 0xFF).toString(16).toUpperCase().padStart(2, '0');
+  const el = id => document.getElementById(id);
+
+  function buildFrame() {
+    // Pack up to 15 payload/ID bytes into a single 16-byte CoreSight Formatter Frame
+    const bytes = new Array(16).fill(null);
+    let aux = 0;
+    let curId = null;
+    let idx = 0;
+
+    for (const item of inputs) {
+      if (idx >= 15) break;
+      const needId = curId !== item.atid;
+      if (needId) {
+        // ID change MUST sit on an even byte (0, 2, ..., 14)
+        if (idx % 2 === 1) {
+          // Place data at odd byte first, or pad null ID if needed
+          if (idx >= 14) break;
+          // Emit ID on next even slot after putting 0x00 placeholder? Better: emit ID on even slot cleanly
+          bytes[idx] = { raw: 0x00, kind: 'pad', atid: curId, label: 'PAD' };
+          idx++;
+        }
+        if (idx >= 15) break;
+        const encodedId = ((item.atid & 0x7F) << 1) | 0x01; // bit0 = 1 -> ID byte
+        bytes[idx] = { raw: encodedId, kind: 'id', atid: item.atid, label: `ID=${hex(item.atid)}` };
+        // Aux bit for this pair: 0 => ID applies to NEXT byte (odd byte idx+1)
+        curId = item.atid;
+        idx++;
+      }
+      if (idx >= 15) break;
+      if (idx % 2 === 0) {
+        // Even data byte: bit0 cleared to 0, real bit0 stored in aux[idx/2]
+        const lsb = item.val & 1;
+        if (lsb) aux |= (1 << (idx / 2));
+        bytes[idx] = {
+          raw: item.val & 0xFE,
+          orig: item.val,
+          lsb,
+          kind: 'data',
+          atid: item.atid,
+          label: `D(${hex(item.atid)})`
+        };
+      } else {
+        bytes[idx] = {
+          raw: item.val,
+          orig: item.val,
+          kind: 'data',
+          atid: item.atid,
+          label: `D(${hex(item.atid)})`
+        };
+      }
+      idx++;
+    }
+    bytes[15] = { raw: aux, kind: 'aux', label: 'AUX LSBs' };
+    return bytes;
+  }
+
+  function decodeFrame(bytes) {
+    const aux = bytes[15].raw;
+    let activeId = null;
+    const streams = {};
+    for (let i = 0; i < 15; i++) {
+      const b = bytes[i];
+      if (!b) continue;
+      if (i % 2 === 0) {
+        if ((b.raw & 1) === 1) {
+          activeId = (b.raw >> 1) & 0x7F;
+        } else if (activeId !== null) {
+          const recovered = (b.raw & 0xFE) | ((aux >> (i / 2)) & 1);
+          (streams[activeId] ||= []).push(recovered);
+        }
+      } else {
+        if (b.kind !== 'pad' && activeId !== null) {
+          (streams[activeId] ||= []).push(b.raw);
+        }
+      }
+    }
+    return streams;
+  }
+
+  function render() {
+    const bytes = buildFrame();
+    const grid = el('frameGrid');
+    grid.innerHTML = '';
+    bytes.forEach((b, i) => {
+      const div = document.createElement('div');
+      let cls = 'cell';
+      if (!b) {
+        div.className = cls;
+        div.innerHTML = `<div class="idx">B${i}</div><div class="hex">--</div><div class="tag">空</div>`;
+      } else {
+        if (b.kind === 'id') cls += ' id-byte';
+        else if (b.kind === 'aux') cls += ' aux';
+        else if (b.kind === 'data') cls += b.atid === 0x10 ? ' data-c0' : (b.atid === 0x11 ? ' data-c1' : ' data-c2');
+        div.className = cls;
+        const extra = b.kind === 'aux'
+          ? `bin:${b.raw.toString(2).padStart(8,'0')}`
+          : (b.kind === 'data' && i % 2 === 0 ? `LSB→A[${i/2}]=${b.lsb}` : b.label);
+        div.innerHTML = `<div class="idx">Byte ${i}${i===15?' (Aux)':(i%2===0?' (偶)':' (奇)')}</div><div class="hex">${hex(b.raw)}</div><div class="tag">${extra}</div>`;
+      }
+      grid.appendChild(div);
+    });
+
+    // Input view
+    const inBox = el('inStream');
+    if (!inputs.length) {
+      inBox.innerHTML = '<span style="color:var(--muted)">尚未送入封包</span>';
+    } else {
+      inBox.innerHTML = inputs.map(it =>
+        `<span class="chip">${it.srcName} [${hex(it.atid)}]: <b>${hex(it.val)}</b></span>`
+      ).join('');
+    }
+
+    // Decoded view
+    const dec = decodeFrame(bytes);
+    const outBox = el('outStream');
+    const keys = Object.keys(dec);
+    if (!keys.length) {
+      outBox.innerHTML = '<span style="color:var(--muted)">等待封裝資料...</span>';
+    } else {
+      outBox.innerHTML = keys.map(k => {
+        const idNum = Number(k);
+        const list = dec[k].map(v => hex(v)).join(' ');
+        const warn = collisionMode && idNum === 0x10 ? ' <b style="color:var(--coral)">← Core0 與 Core1 同用 0x10，已混成亂碼！</b>' : '';
+        return `<div><b>ATID ${hex(idNum)}</b> → ${list}${warn}</div>`;
+      }).join('');
+    }
+  }
+
+  function push(srcName, atid) {
+    const arr = samples[atid] || samples[0x10];
+    const val = arr[ptr[atid]++ % arr.length];
+    const effId = (collisionMode && srcName === 'Core 1') ? 0x10 : atid;
+    inputs.push({ srcName, atid: effId, val });
+    if (inputs.length > 10) inputs.shift();
+    render();
+  }
+
+  el('add0').onclick = () => push('Core 0', 0x10);
+  el('add1').onclick = () => push('Core 1', 0x11);
+  el('add2').onclick = () => push('STM', 0x20);
+  el('btnCollide').onclick = () => {
+    collisionMode = !collisionMode;
+    el('btnCollide').textContent = collisionMode ? '⚠ ATID 衝突模式：ON（Core1 撞 0x10！）' : '⚠ 模擬 ATID 衝突';
+    el('explainBox').innerHTML = collisionMode
+      ? '<b style="color:var(--coral)">衝突實驗開啟！</b>現在 Core 0 與 Core 1 都被誤設為同一個 <code>ATID=0x10</code>。點上方送資料看看：Formatter 與解碼器完全分不清這兩顆核心的封包，所有位元組會混在同一條串流裡變成無法還原的亂碼！'
+      : '已恢復獨立 ATID（Core0=0x10, Core1=0x11, STM=0x20）。有效 ATID 範圍為 <code>0x01–0x6F</code>。';
+    inputs = [];
+    render();
+  };
+  el('btnClear').onclick = () => { inputs = []; render(); };
+
+  // Seed 4 sample bytes so the frame is immediately alive!
+  push('Core 0', 0x10);
+  push('Core 0', 0x10);
+  push('Core 1', 0x11);
+  push('STM', 0x20);
+})();
+</script>
+</body>
+</html>
